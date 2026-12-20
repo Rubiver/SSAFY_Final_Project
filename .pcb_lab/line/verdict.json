@@ -1,0 +1,74 @@
+{
+  "model_sha256": "9d00852f3c06d20fc0741df45552def96f58af16d52eaec331d61bc825ba66f1",
+  "model": "HRIPCB · finetune · 9d00852f",
+  "conf": 0.25,
+  "single_conf": 0.32,
+  "shots": 5,
+  "imgsz": 960,
+  "rule": "같은 자리의 평균 신뢰도가 conf 이상인 결함이 1개라도 있으면 NG (사진 1장이면 single_conf). Val 정상 오탐 1% 이하에서 불량을 가장 많이 잡는 값",
+  "data": "HRIPCB 실제 결함 사진 + 중앙값으로 합성한 양품, 가상 벨트(belt)와 인쇄물 촬영(print)으로 렌더링",
+  "val": {
+    "burst": {
+      "belt": {
+        "ng_caught": 99.0,
+        "ng_total": 102,
+        "ok_passed": 99.0,
+        "ok_total": 100
+      },
+      "print": {
+        "ng_caught": 73.0,
+        "ng_total": 102,
+        "ok_passed": 99.0,
+        "ok_total": 100
+      },
+      "balanced_accuracy": 0.9165686274509803
+    },
+    "single": {
+      "belt": {
+        "ng_caught": 98.8,
+        "ng_total": 102,
+        "ok_passed": 99.2,
+        "ok_total": 100
+      },
+      "print": {
+        "ng_caught": 69.8,
+        "ng_total": 102,
+        "ok_passed": 98.8,
+        "ok_total": 100
+      },
+      "balanced_accuracy": 0.908235294117647
+    }
+  },
+  "test": {
+    "burst": {
+      "belt": {
+        "ng_caught": 100.0,
+        "ng_total": 102,
+        "ok_passed": 99.0,
+        "ok_total": 100
+      },
+      "print": {
+        "ng_caught": 76.0,
+        "ng_total": 102,
+        "ok_passed": 98.0,
+        "ok_total": 100
+      },
+      "balanced_accuracy": 0.9238725490196078
+    },
+    "single": {
+      "belt": {
+        "ng_caught": 98.4,
+        "ng_total": 102,
+        "ok_passed": 99.2,
+        "ok_total": 100
+      },
+      "print": {
+        "ng_caught": 74.0,
+        "ng_total": 102,
+        "ok_passed": 97.6,
+        "ok_total": 100
+      },
+      "balanced_accuracy": 0.9145490196078432
+    }
+  }
+}

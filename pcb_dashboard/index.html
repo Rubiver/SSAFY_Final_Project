@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PCB · Evaluation Monitor</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/vendor/chart.umd.min.js"></script>
+  <script defer src="/app.js"></script>
+  <script defer src="/upload.js"></script>
+  <script defer src="/live_filter.js"></script>
+  <script defer src="/live.js"></script>
+</head>
+<body>
+<main>
+  <header><div><div class="eyebrow">YOLO26 / PCB DEFECT DETECTION</div><h1>PCB 검사 · 평가 모니터</h1><p>이미지를 올려 결함을 확인하고, 검사 통계와 모델 성능을 함께 살펴보세요.</p></div><div class="connection" id="connection" role="status" aria-live="polite">연결 중</div></header>
+  <nav class="workspace-nav"><a href="/line">분류 라인</a><a href="#camera-panel">실시간 검사</a><a href="#evaluation-panel">모델 평가</a><a href="#upload-title">이미지 검사</a></nav>
+  <section id="camera-panel" class="panel live-panel">
+    <div class="panel-heading"><div><div class="eyebrow">LIVE INSPECTION</div><h2>컨베이어 카메라 검사</h2><p>웹캠 · USB 카메라 / 선택한 학습 모델로 프레임 추론</p></div><span id="live-badge" class="connection">대기</span></div>
+    <div class="upload-controls">
+      <label class="model-picker">실시간 검사 모델<select id="live-model"></select></label>
+      <label>카메라<select id="live-camera"><option value="">기본 카메라</option></select></label>
+      <button id="camera-refresh" type="button">카메라 목록</button>
+      <label>입력 크기<select id="live-imgsz"><option value="640">640 px</option><option value="960">960 px</option><option value="1280" selected>1280 px</option></select></label>
+      <label>평균 신뢰도<input id="live-conf" type="number" min="0.01" max="0.99" step="0.01" value="0.25"></label>
+    </div>
+    <div class="live-views"><figure><figcaption>카메라 원본</figcaption><video id="live-video" autoplay muted playsinline></video></figure><figure><figcaption>마지막 분석 프레임 · 탐지 박스</figcaption><canvas id="live-canvas" width="1280" height="720"></canvas></figure></div>
+    <div class="upload-actions"><button id="live-start" type="button" class="primary-button">추론 시작</button><button id="live-stop" type="button" disabled>정지</button><span id="live-status" role="status">카메라 사용 권한은 시작할 때 요청합니다.</span></div>
+    <div id="live-verdict" class="live-verdict" role="status">판정 대기</div>
+    <div id="live-stats" class="live-stats">분석 프레임 0 · 현재 탐지 0</div>
+    <div class="charts"><div class="chart-box"><canvas id="live-trend" aria-label="최근 프레임별 탐지 박스 수"></canvas></div><div class="chart-box"><canvas id="live-classes" aria-label="실시간 클래스별 탐지 누적"></canvas></div></div>
+    <p class="upload-note">같은 자리의 신뢰도를 최근 8프레임 동안 평균 내어 기준을 넘은 박스만 결함으로 확정합니다. 한순간 나타난 박스는 표시하지 않습니다. 보드를 바꾼 뒤에는 2초 정도 움직이지 말고 기다리세요. 실시간 통계는 현재 실행의 프레임 기준입니다. 같은 결함이 여러 프레임에서 반복 집계되며, 고유 PCB 수·불량률·mAP가 아닙니다. 박스는 분석한 프레임 위에 표시됩니다. 정지 후 다시 시작하면 통계가 초기화됩니다.</p>
+  </section>
+  <section id="evaluation-panel" class="panel evaluation-runner">
+    <div class="panel-heading"><div><div class="eyebrow">GROUND TRUTH EVALUATION</div><h2>가중치별 라벨 평가</h2><p>선택 모델의 데이터셋과 정답 라벨로 실제 평가합니다. 완료되면 아래 차트가 자동 갱신됩니다.</p></div></div>
+    <div class="upload-controls"><label class="model-picker">평가 모델<select id="eval-model"></select></label><label>평가 구분<select id="eval-split"><option value="val">Val · 설정 비교</option><option value="test">Test · 최종 확인</option><option value="both">Val + Test</option></select></label><label>평가 크기<select id="eval-imgsz"><option value="640">640 px</option><option value="960">960 px</option><option value="1280">1280 px</option></select></label><button id="eval-start" type="button" class="primary-button">라벨 평가 실행</button></div>
+    <p id="eval-status" role="status">학습 가중치 확인 중</p>
+  </section>
+  <div class="section-heading evaluation-heading"><h2>라벨 기반 Val / Test 평가</h2><span>04 노트북의 평가 결과</span></div>
+  <section class="toolbar" aria-label="평가 선택">
+    <label>데이터셋<select id="dataset"></select></label>
+    <label class="model-picker">모델 · 평가 설정<select id="group"></select></label>
+    <label class="follow"><input id="follow" type="checkbox" checked> 최신 모델 따라가기</label>
+    <button id="refresh" type="button">지금 새로고침</button>
+  </section>
+  <p id="empty" hidden>아직 저장된 평가가 없습니다. 04 노트북의 val 또는 test 평가 셀을 실행하세요.</p>
+  <div id="content" hidden>
+    <div class="section-heading"><h2 id="metric-title">선택한 모델 · Test</h2><span id="test-meta"></span></div>
+    <section class="metrics" id="metrics" aria-label="최신 테스트 지표"></section>
+    <section class="charts">
+      <article class="panel"><div class="panel-heading"><div><h2>전체 성능 비교</h2><p>동일 가중치 · 동일 평가 설정</p></div><span class="unit">단위 %</span></div><div class="chart-box"><canvas id="overall-chart" role="img" aria-label="검증 및 테스트 Precision, Recall, mAP 비교"></canvas></div></article>
+      <article class="panel"><div class="panel-heading"><div><h2>결함별 성능</h2><p>클래스별 강점과 누락 확인</p></div><label class="compact">지표<select id="class-metric"><option value="recall">Recall</option><option value="precision">Precision</option><option value="map50">AP50</option><option value="map50_95">AP50–95</option></select></label></div><div class="chart-box"><canvas id="class-chart" role="img" aria-label="결함 클래스별 검증 및 테스트 성능"></canvas></div></article>
+    </section>
+    <article class="panel"><div class="panel-heading"><div><h2>클래스별 Precision / Recall 분포</h2><p>오른쪽 위일수록 누락과 오탐이 적습니다. 원 크기는 AP50입니다. Test 우선, 없으면 Val을 표시합니다.</p></div></div><div class="chart-box"><canvas id="quality-chart" aria-label="클래스별 정밀도 재현율 버블 차트"></canvas></div></article>
+    <article class="panel history"><div class="panel-heading"><div><h2>Test 평가 이력</h2><p>선택한 데이터셋의 평가 실행 순서입니다. 학습 epoch가 아닙니다.</p></div><span id="history-count" class="unit"></span></div><div class="history-box"><canvas id="history-chart" role="img" aria-label="테스트 평가 실행별 지표 추이"></canvas></div></article>
+    <article class="panel"><div class="panel-heading"><div><h2>클래스 상세</h2><p id="detail-note"></p></div><div class="tabs" aria-label="상세 데이터 구분"><button id="detail-val" aria-pressed="false">Val</button><button id="detail-test" aria-pressed="true">Test</button></div></div><div class="table-scroll"><table><thead><tr><th scope="col">결함 클래스</th><th scope="col">이미지</th><th scope="col">결함 수</th><th scope="col">Precision</th><th scope="col">Recall</th><th scope="col">AP50</th><th scope="col">AP50–95</th></tr></thead><tbody id="class-rows"></tbody></table></div></article>
+    <details><summary>평가 기록과 지표 해석</summary><div id="provenance"></div><p>전체 P·R은 Ultralytics의 클래스 평균입니다. 평가 P·R은 평가기가 선택한 동작점 기준이며, 시각화의 conf=0.25 결과와 같다고 가정하지 않습니다. AP는 여러 confidence 임계값의 PR 곡선으로 계산합니다.</p><p>설정은 val로 선택하고 test는 최종 확인에 사용하세요. 이력에서 test를 반복 확인해 설정을 고르면 독립적인 최종 평가의 의미가 약해집니다.</p></details>
+  </div>
+  <section class="upload-section" aria-labelledby="upload-title">
+    <div class="section-heading"><h2 id="upload-title">이미지 업로드 검사</h2><span>학습된 PCB 모델로 추론 · 이미지당 최대 12MB</span></div>
+    <form id="upload-form" class="panel">
+      <div class="upload-controls">
+        <label class="model-picker">검사 모델<select id="upload-model" required></select></label>
+        <label>신뢰도 임계값<input id="upload-conf" type="number" min="0.01" max="0.99" step="0.01" value="0.25" required></label>
+        <label>입력 크기<select id="upload-imgsz"><option value="640">640 px</option><option value="960">960 px</option><option value="1280">1280 px</option></select></label>
+      </div>
+      <div class="upload-drop">
+        <label for="upload-files">검사할 PCB 이미지 선택</label>
+        <input id="upload-files" type="file" accept="image/jpeg,image/png,image/webp,image/bmp" multiple>
+        <p>JPG · PNG · WEBP · BMP / 한 번에 최대 20장</p>
+        <p id="upload-selection">아직 선택한 이미지가 없습니다.</p>
+      </div>
+      <div class="upload-actions"><button id="upload-submit" class="primary-button" type="submit" disabled>YOLO 검사 시작</button><span id="upload-status" role="status" aria-live="polite">모델 확인 중…</span></div>
+    </form>
+    <div class="section-heading"><h2>업로드 검사 통계</h2><span id="upload-scope">선택한 모델 · 신뢰도 · 입력 크기 기준</span></div>
+    <section id="upload-stats" class="metrics" aria-label="업로드 추론 누적 통계"></section>
+    <p class="upload-note">통계는 검사 실행 기준입니다. 같은 이미지를 다시 검사하면 새 이력으로 집계합니다. 정답 라벨이 없으므로 mAP·Recall은 계산하지 않으며, 미탐지를 정상 판정으로 해석하지 않습니다.</p>
+    <div class="upload-results">
+      <article class="panel"><div class="panel-heading"><h2>결함별 누적 탐지</h2><span class="unit">단위: 박스 개수</span></div><div class="upload-chart-box"><canvas id="upload-count-chart" role="img" aria-label="업로드 이미지의 결함별 누적 탐지 박스 수"></canvas></div></article>
+      <article class="panel"><div class="panel-heading"><h2>최근 검사 이력</h2><span id="upload-history-count" class="unit"></span></div><div id="upload-history" class="upload-history"></div></article>
+    </div>
+    <article id="upload-result" class="panel" hidden>
+      <div class="panel-heading"><div><h2 id="upload-result-title">검사 결과</h2><p id="upload-result-info"></p></div><a id="download-result" download="pcb-result.jpg">박스 이미지 저장</a></div>
+      <div class="image-comparison"><figure><figcaption>원본</figcaption><img id="original-image" alt="업로드한 원본 PCB 이미지"></figure><figure><figcaption>YOLO 탐지 결과</figcaption><img id="annotated-image" alt="결함별 바운딩 박스와 신뢰도가 표시된 PCB 이미지"></figure></div>
+      <p id="upload-zero" hidden>탐지된 박스가 없습니다. 결함이 없다는 뜻은 아니며, 모델 성능과 신뢰도 임계값을 함께 확인하세요.</p>
+      <details><summary>탐지 박스 상세</summary><div class="table-scroll"><table><thead><tr><th>결함 클래스</th><th>신뢰도</th><th>좌표 (x1, y1, x2, y2)</th></tr></thead><tbody id="upload-boxes"></tbody></table></div></details>
+    </article>
+  </section>
+  <p id="warning" class="warning" hidden></p>
+  <footer><span>LOCAL EVALUATION PIPELINE</span><span id="updated">2초마다 자동 확인 · Chart.js 4.5.1</span></footer>
+</main>
+</body>
+</html>

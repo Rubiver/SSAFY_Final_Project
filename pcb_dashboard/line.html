@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PCB 분류 라인</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/line.css">
+  <script defer src="/line.js"></script>
+  <script defer src="/cell.js"></script>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>PCB 분류 라인</h1><p>촬영한 보드를 YOLO로 판정해 불량은 Dobot이, 양품은 SO-ARM101이 옮깁니다.</p></div>
+    <button id="estop" type="button" class="estop">비상정지</button>
+  </header>
+  <nav class="workspace-nav"><a href="/line" aria-current="page">분류 라인</a><a href="/#camera-panel">실시간 검사</a><a href="/#evaluation-panel">모델 평가</a><a href="/#upload-title">이미지 검사</a></nav>
+
+  <section class="panel status" id="status" data-state="IDLE">
+    <div class="status-line"><strong id="state">연결 중</strong><span id="message" role="status" aria-live="polite"></span><span id="progress" class="unit"></span></div>
+    <div class="flow" aria-label="공정 단계">
+      <div class="step" data-step="FEED">투입·정지</div>
+      <div class="step" data-step="CAPTURE">촬영</div>
+      <div class="step" data-step="JUDGE">판정</div>
+      <div class="lane ng"><span>불량</span><div class="step" data-step="DOBOT">Dobot 흡착 분류</div><div class="end">불량함 <b id="count-ng">0</b></div></div>
+      <div class="lane ok"><span>양품</span><div class="step" data-step="RELEASE">컨베이어 배출</div><div class="step" data-step="ARM">SO-ARM101</div><div class="step" data-step="LOAD">TurtleBot3</div><div class="end">적재 <b id="count-ok">0</b></div></div>
+    </div>
+  </section>
+
+  <section class="panel" id="cell">
+    <div class="panel-heading"><h2>가상 작업 셀</h2><span id="cell-facts" class="unit"></span></div>
+    <div class="cell-grid">
+      <figure><div class="frame"><img id="live" alt="가상 D435i 실시간 영상" hidden><p id="live-empty">시작하면 D435i 영상이 나옵니다.</p></div>
+        <figcaption>D435i 실시간 영상 · 초록 선은 영상에서 찾은 PCB, 노란 선은 정지 위치</figcaption></figure>
+      <div class="cell-drawings">
+        <figure><svg id="cell-top" viewBox="-315 -100 720 520" role="img" aria-label="위에서 본 Dobot, 컨베이어, 카메라"></svg><figcaption>위에서 본 배치 · 노란 영역은 카메라 시야</figcaption></figure>
+        <figure><svg id="cell-side" viewBox="-90 -180 520 320" role="img" aria-label="옆에서 본 Dobot 팔"></svg><figcaption>옆에서 본 Dobot 팔</figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <div class="line-grid">
+    <section class="panel">
+      <div class="panel-heading"><h2 id="frame-title">검사 프레임</h2><span id="verdict" class="verdict" hidden></span></div>
+      <div class="frame"><img id="frame" alt="" hidden><p id="frame-empty">사이클을 시작하면 판정한 프레임이 표시됩니다.</p></div>
+      <p><a id="original" target="_blank" hidden>원본 사진 열기</a></p>
+      <dl class="facts" id="facts"></dl>
+    </section>
+    <div>
+      <form id="controls" class="panel">
+        <h2>라인 실행</h2>
+        <div class="modes" role="radiogroup" aria-label="실행 모드"><label><input type="radio" name="mode" value="simulation" checked> 시뮬레이션</label><label><input type="radio" name="mode" value="hardware"> 실제 장비</label></div>
+        <div id="hardware-fields" hidden>
+          <label>검사할 보드 수<input id="count" type="number" min="1" max="100" value="10"></label>
+          <label class="check"><input id="area" type="checkbox"> 로봇 작업 반경과 TurtleBot3 적재함이 비어 있고, 물리 비상정지에 손이 닿습니다.</label>
+          <p id="hardware-problem" class="upload-error"></p>
+        </div>
+        <div class="fields" id="simulation-fields">
+          <label>양품 수량<input id="ok" type="number" min="0" max="100" value="10" required></label>
+          <label>불량 수량<input id="ng" type="number" min="0" max="100" value="10" required></label>
+          <label>재생 배속<select id="speed"><option value="1">1배</option><option value="5" selected>5배</option><option value="20">20배</option><option value="1000">최대</option></select></label>
+        </div>
+        <div class="buttons"><button id="start" class="primary-button" type="submit">시작</button><button id="stop" type="button">사이클 후 정지</button><button id="reset" type="button">복구</button></div>
+        <p id="error" class="upload-error" role="alert"></p>
+        <div id="faults"><h3>예외 넣기</h3>
+        <div class="buttons"><button type="button" data-fault="timeout">판정 타임아웃</button><button type="button" data-fault="pick">흡착 실패</button><button type="button" data-fault="grip">파지 실패</button></div></div>
+      </form>
+      <section class="panel"><h2>장비 상태</h2><ul id="devices" class="devices"></ul></section>
+    </div>
+  </div>
+
+  <section class="metrics line-metrics" id="metrics" aria-label="이번 실행 지표"></section>
+  <section class="panel">
+    <div class="panel-heading"><div><h2>사이클 기록</h2><p>행을 선택하면 해당 프레임을 봅니다.</p></div><button id="follow" type="button" hidden>최신 프레임 보기</button></div>
+    <div class="table-scroll"><table><thead><tr><th scope="col">보드</th><th scope="col">실제</th><th scope="col">판정</th><th scope="col">검출 결함</th><th scope="col">도착</th><th scope="col">재시도</th><th scope="col">위치 오차</th><th scope="col">사이클</th></tr></thead><tbody id="cycles"></tbody></table></div>
+    <p id="no-cycles">아직 실행한 사이클이 없습니다.</p>
+  </section>
+  <p class="upload-note" id="sim-note">시뮬레이션의 장비 동작 시간과 흡착·파지 실패율은 가정값입니다. 사이클 타임과 처리 성공률은 실제 장비로 다시 측정해야 합니다. 양품은 같은 보드 사진 여러 장의 중앙값으로 결함을 지워 만든 이미지입니다.</p>
+</main>
+</body>
+</html>

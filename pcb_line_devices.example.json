@@ -1,0 +1,48 @@
+{
+  "workspace_checked": false,
+  "dobot": {
+    "port": "/dev/serial/by-id/DOBOT_PORT",
+    "speed_percent": 20,
+    "belt_z_mm": null,
+    "travel_z_mm": null,
+    "reject_bin_mm": [null, null, null],
+    "limits_mm": {"x": [null, null], "y": [null, null], "z": [null, null]},
+    "suction_wait_s": 0.5,
+    "move_timeout_s": 10
+  },
+  "conveyor": {
+    "port": 8770,
+    "token": null,
+    "speed_mm_s": null,
+    "feed_timeout_s": 30,
+    "release_mm": null
+  },
+  "camera": {
+    "serial": "",
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "exposure": 156,
+    "white_balance": 4600,
+    "belt_axis": null,
+    "roi": []
+  },
+  "arm": {
+    "enabled": true,
+    "port": "/dev/serial/by-id/SO101_PORT",
+    "speed_ticks_s": 300,
+    "max_lag_ticks": 250,
+    "arrive_ticks": 40,
+    "grip_margin_ticks": 30,
+    "grip_squeeze_ticks": 60
+  },
+  "agv": {
+    "enabled": true,
+    "capacity": 5,
+    "deliver": false,
+    "unload_pose": [0.0, 0.0, 0.0],
+    "load_pose": [0.0, 0.0, 0.0],
+    "unload_wait_s": 20,
+    "drive_timeout_s": 120
+  }
+}

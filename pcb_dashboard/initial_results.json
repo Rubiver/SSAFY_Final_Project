@@ -1,0 +1,32 @@
+{
+  "description": "사용자가 제공한 완료된 HRIPCB 평가 로그. 전체 지표는 출력된 4자리, 클래스 지표는 출력된 3자리 소수를 그대로 보존. 평가 실행 시각은 알 수 없음.",
+  "dataset": "HRIPCB",
+  "weights": "runs/pcb/HRIPCB/finetune/weights/best.pt",
+  "evaluation": {"imgsz": 640, "conf": 0.001, "iou": 0.7, "max_det": 300, "augment": false, "agnostic_nms": false},
+  "val": {
+    "overall": {"precision": 0.8437, "recall": 0.7053, "map50": 0.7774, "map50_95": 0.3824},
+    "image_count": 204,
+    "speed": {"preprocess": 0.5, "inference": 14.8, "postprocess": 0.3},
+    "classes": [
+      {"id": 0, "name": "missing_hole", "images": 34, "instances": 134, "precision": 0.962, "recall": 0.940, "map50": 0.974, "map50_95": 0.559},
+      {"id": 1, "name": "mouse_bite", "images": 34, "instances": 142, "precision": 0.812, "recall": 0.668, "map50": 0.735, "map50_95": 0.346},
+      {"id": 2, "name": "open_circuit", "images": 34, "instances": 136, "precision": 0.753, "recall": 0.684, "map50": 0.786, "map50_95": 0.336},
+      {"id": 3, "name": "short", "images": 34, "instances": 140, "precision": 0.846, "recall": 0.850, "map50": 0.871, "map50_95": 0.439},
+      {"id": 4, "name": "spur", "images": 34, "instances": 138, "precision": 0.814, "recall": 0.471, "map50": 0.603, "map50_95": 0.264},
+      {"id": 5, "name": "spurious_copper", "images": 34, "instances": 134, "precision": 0.876, "recall": 0.619, "map50": 0.695, "map50_95": 0.350}
+    ]
+  },
+  "test": {
+    "overall": {"precision": 0.9206, "recall": 0.7473, "map50": 0.8239, "map50_95": 0.4124},
+    "image_count": 204,
+    "speed": {"preprocess": 0.5, "inference": 12.9, "postprocess": 0.3},
+    "classes": [
+      {"id": 0, "name": "missing_hole", "images": 34, "instances": 162, "precision": 0.978, "recall": 0.981, "map50": 0.994, "map50_95": 0.561},
+      {"id": 1, "name": "mouse_bite", "images": 34, "instances": 160, "precision": 0.910, "recall": 0.630, "map50": 0.789, "map50_95": 0.384},
+      {"id": 2, "name": "open_circuit", "images": 34, "instances": 128, "precision": 0.863, "recall": 0.739, "map50": 0.802, "map50_95": 0.375},
+      {"id": 3, "name": "short", "images": 34, "instances": 144, "precision": 0.909, "recall": 0.826, "map50": 0.896, "map50_95": 0.429},
+      {"id": 4, "name": "spur", "images": 34, "instances": 142, "precision": 0.944, "recall": 0.595, "map50": 0.685, "map50_95": 0.344},
+      {"id": 5, "name": "spurious_copper", "images": 34, "instances": 146, "precision": 0.920, "recall": 0.712, "map50": 0.778, "map50_95": 0.382}
+    ]
+  }
+}

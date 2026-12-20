@@ -1,0 +1,768 @@
+"""Drivers against byte-level emulators written from the protocol documents. No hardware needed."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+import copy
+import json
+import math
+import socket
+import struct
+import time
+
+import numpy as np
+from PIL import Image
+
+import pcb_belt_rpi as pi
+import pcb_line_devices as hw
+from pcb_inference import InferenceError, PredictionService
+from pcb_line import LineController
+from pcb_line_sim import camera_matrix, project, render, simulated_calibration
+from test_pcb_line import Boards, fake_model
+
+CONFIG = json.loads((Path(hw.__file__).parent / "pcb_line_devices.example.json").read_text(encoding="utf-8"))
+CONFIG["workspace_checked"] = True
+CONFIG["dobot"].update(belt_z_mm=-20, travel_z_mm=30, reject_bin_mm=[60, -230, -10], suction_wait_s=.01, move_timeout_s=3,
+                       limits_mm={"x": [40, 260], "y": [-250, 60], "z": [-25, 60]})
+CONFIG["conveyor"].update(host="127.0.0.1", token="test-token-0123456789", speed_mm_s=40, release_mm=2, feed_timeout_s=20)
+CONFIG["arm"].update(speed_ticks_s=20000)
+CONFIG["camera"].update(belt_axis="x")
+CONFIG["agv"].update(capacity=2)
+
+
+class Line:
+    """The virtual world behind the emulators: what lies on the belt right now."""
+    def __init__(self):
+        self.boards, self.on_belt = [], None
+        self.approach = 3                      # camera frames until a board arrives
+        self.start, self.step = -110, 22       # mm from its final place, and movement per frame
+        self.offset = 0
+        self.pick_failures, self.slipping, self.frames = 0, False, 0
+        self.motor = FakeMotor(self)
+
+    @property
+    def pose(self):
+        return 230, 5 + self.offset, 4
+
+
+class FakeMotor:
+    """The GPIO pins of the Raspberry Pi; everything above them is the real pcb_belt_rpi code."""
+    def __init__(self, line):
+        self.line, self.running, self.leaving, self.log = line, False, False, []
+
+    def on(self):
+        self.leaving = self.line.on_belt is not None
+        self.running = True
+        self.log.append("on")
+
+    def off(self):
+        if self.running:
+            self.log.append("off")
+            if self.leaving and not self.line.slipping:
+                self.line.on_belt = None
+        self.running = False
+
+
+def raspberry_pi(test, line, port, lease=5, **changes):
+    """The real Pi program. The long lease hides slow rendering in the tests."""
+    config = {"laptop": "127.0.0.1", "port": port, "token": CONFIG["conveyor"]["token"], **changes}
+    stop = Event()
+    thread = Thread(target=pi.follow, args=(pi.Belt(line.motor, lease), config, stop), daemon=True)
+    thread.start()
+    test.addCleanup(lambda: (stop.set(), thread.join(2)))
+    return SimpleNamespace(config=config, unplug=stop.set)
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+class FakeSerial:
+    def __init__(self):
+        self.out, self.broken, self.closed = b"", False, False
+
+    def reset_input_buffer(self):
+        self.out = b""
+
+    def read(self, count):
+        data, self.out = self.out[:count], self.out[count:]
+        return data
+
+    def write(self, data):
+        if self.broken or self.closed:
+            raise OSError("device disconnected")
+        self.handle(bytes(data))
+
+    def close(self):
+        self.closed = True
+
+
+class FakeDobot(FakeSerial):
+    def __init__(self, line):
+        super().__init__()
+        self.line, self.position, self.moving_to = line, [200.0, 0.0, 10.0], None
+        self.index, self.done, self.running = 0, 0, False
+        self.suction = self.holding = False
+        self.alarm, self.frozen, self.log = b"\0" * 16, False, []
+
+    def handle(self, data):
+        assert data[:2] == b"\xaa\xaa" and data[2] == len(data) - 4, data
+        assert (sum(data[3:-1]) + data[-1]) % 256 == 0, "checksum"
+        command, ctrl, params = data[3], data[4], data[5:-1]
+        self.log.append((command, ctrl))
+        if command != 242:
+            self._advance()                        # the robot moves between any two messages
+        reply = b""
+        if command == 10:
+            reply = struct.pack("<8f", *self.position, 0, 0, 45, 45, 0)
+        elif command == 20:
+            reply = self.alarm
+        elif command == 21:
+            assert ctrl == 1
+            self.alarm = b"\0" * 16
+        elif command == 62:
+            assert ctrl == 1 and params[0] == 1
+            self.suction = bool(params[1])
+            if self.suction and self.line.on_belt and self.position[2] <= -19:
+                if self.line.pick_failures:
+                    self.line.pick_failures -= 1
+                elif math.dist(self.position[:2], self.line.pose[:2]) < 8:
+                    self.holding, self.line.on_belt = True, None
+            elif not self.suction:
+                self.holding = False
+        elif command == 83:
+            assert len(params) == 8
+        elif command == 84:
+            assert ctrl == 3 and len(params) == 17
+            mode, *target = struct.unpack("<B4f", params)
+            assert mode in (1, 2)
+            self.index += 1
+            self.moving_to = target[:3]
+            reply = struct.pack("<Q", self.index)
+        elif command == 240:
+            self.running = True
+        elif command == 242:
+            self.running, self.moving_to = False, None
+        elif command == 245:
+            self.index = self.done = 0
+        elif command == 246:
+            reply = struct.pack("<Q", self.done)
+        else:
+            raise AssertionError(f"unexpected command {command}")
+        payload = bytes([command, ctrl]) + reply
+        # Line noise before a frame must be skipped.
+        self.out = b"\x00\xaa\x01" + b"\xaa\xaa" + bytes([len(payload)]) + payload + bytes([(256 - sum(payload) % 256) % 256])
+
+    def _advance(self):
+        if self.running and self.moving_to and not self.frozen:
+            self.position, self.moving_to, self.done = list(self.moving_to), None, self.index
+
+
+class FakeServos(FakeSerial):
+    def __init__(self, line):
+        super().__init__()
+        self.line = line
+        self.memory = {i: bytearray(80) for i in range(1, 7)}
+        self.blocked_at, self.stuck, self.max_jump, self.error = None, False, 0, 0
+        for i in self.memory:
+            self.put(i, 3, 777)
+            self.put(i, 31, 100 + i)
+            self.put(i, 42, 4000)                      # a stale goal from the previous session
+            self.put(i, 56, 2000)
+
+    def put(self, servo, address, value):
+        self.memory[servo][address:address + 2] = value.to_bytes(2, "little")
+
+    def get(self, servo, address):
+        return int.from_bytes(self.memory[servo][address:address + 2], "little")
+
+    def _follow(self, servo):
+        if not self.memory[servo][40] or self.stuck:
+            return
+        goal = self.get(servo, 42)
+        if servo == 6 and self.blocked_at is not None:
+            goal = max(goal, self.blocked_at)          # closing means decreasing ticks
+        self.max_jump = max(self.max_jump, abs(goal - self.get(servo, 56)))
+        self.put(servo, 56, goal)
+
+    def handle(self, data):
+        assert data[:2] == b"\xff\xff" and data[3] == len(data) - 4 and (sum(data[2:]) & 0xFF) == 0xFF, data
+        servo, instruction, params = data[2], data[4], data[5:-1]
+        if instruction == 0x83:
+            assert servo == 0xFE and params[:2] == bytes([42, 2]) and (len(params) - 2) % 3 == 0
+            for i in range(2, len(params), 3):
+                self.memory[params[i]][42:44] = params[i + 1:i + 3]
+                self._follow(params[i])
+            return
+        reply = b""
+        if instruction == 2:
+            reply = bytes(self.memory[servo][params[0]:params[0] + params[1]])
+        else:
+            assert instruction == 3
+            self.memory[servo][params[0]:params[0] + len(params) - 1] = params[1:]
+            if params[0] == 40:
+                self._follow(servo)
+        body = bytes([servo, len(reply) + 2, self.error]) + reply
+        self.out = b"\xff\xff" + body + bytes([255 - sum(body) % 256])
+
+
+class Future:
+    def __init__(self, value=None, done=True):
+        self.value, self.finished, self.callbacks = value, done, []
+
+    def done(self):
+        return self.finished
+
+    def result(self):
+        return self.value
+
+    def add_done_callback(self, callback):
+        callback(self) if self.finished else self.callbacks.append(callback)
+
+    def finish(self, value):
+        self.value, self.finished = value, True
+        for callback in self.callbacks:
+            callback(self)
+
+
+class Handle:
+    def __init__(self, status=4, accepted=True, done=True):
+        self.accepted, self.cancelled = accepted, 0
+        self.outcome = Future(SimpleNamespace(status=status), done)
+
+    def get_result_async(self):
+        return self.outcome
+
+    def cancel_goal_async(self):
+        self.cancelled += 1
+
+
+class FakeRos:
+    def __init__(self):
+        self.loads, self.goals, self.stops, self.next = [], [], 0, lambda: Future(Handle())
+
+    def robot_online(self):
+        return True
+
+    def publish_load(self, count):
+        self.loads.append(count)
+
+    def navigate(self, pose):
+        self.goals.append(pose)
+        return self.next()
+
+    def stop_wheels(self):
+        self.stops += 1
+
+    def close(self):
+        pass
+
+
+class FakeCamera(hw.RealSense):
+    def __init__(self, config, wait):
+        hw.Device.__init__(self, wait)
+        self.config = config
+        self.rng = np.random.default_rng(0)
+
+    def _frame(self):
+        line = self.line
+        if line.motor.running and line.on_belt:
+            line.offset += line.step
+        elif line.motor.running and line.boards:
+            line.frames += 1
+            if line.frames > line.approach:
+                line.on_belt, line.frames, line.offset = line.boards.pop(0), 0, line.start
+        if line.on_belt is None:
+            return np.full((1080, 1920, 3), 60, np.uint8)
+        return self.picture(line.on_belt, line.pose)
+
+    def picture(self, board, pose):
+        return render(Boards().image(board, ""), pose, self.rng)
+
+    def close(self):
+        pass
+
+
+def taught():
+    joints = list(hw.SoArm.JOINTS)
+    poses = {name: {joint: 1500 + 100 * i + 10 * j for j, joint in enumerate(joints)} for i, name in enumerate(hw.SoArm.POSES)}
+    return {"homing": {str(i): 100 + i for i in range(1, 7)}, "poses": poses, "gripper_open": 2500, "gripper_closed": 1500}
+
+
+class DriverTests(TestCase):
+    def setUp(self):
+        self.line = Line()
+        self.dobot, self.servos = FakeDobot(self.line), FakeServos(self.line)
+        self.link = hw.DobotLink(self.dobot)
+        self.sleep = lambda s: time.sleep(min(s, .001))
+
+    def arm(self, **changes):
+        arm = hw.SoArm(hw.ServoBus(self.servos), {**CONFIG["arm"], **changes}, self.sleep, taught())
+        return arm
+
+    def test_documented_frames(self):
+        # Get pose: payload 0A 00, checksum 0x100 - 0x0A.
+        self.assertEqual(hw.DobotLink.frame(10, 0), bytes.fromhex("aaaa020a00f6"))
+        # Ping servo 1 is the standard FF FF 01 02 01 FB example.
+        self.assertEqual(hw.ServoBus.frame(1, 1), bytes.fromhex("ffff010201fb"))
+
+    def belt(self, lease=5, fresh=5, **changes):
+        config = {**CONFIG["conveyor"], "port": 0, **changes}
+        hub = hw.BeltHub(config, "127.0.0.1")
+        hub.FRESH_S = fresh
+        self.addCleanup(hub.close)
+        self.pi = raspberry_pi(self, self.line, hub.server.server_port, lease)
+        camera = FakeCamera(CONFIG["camera"], self.sleep)
+        camera.line = self.line
+        belt = hw.Conveyor(hub, camera, config, self.sleep)
+        belt.prepare()
+        return belt
+
+    def until(self, condition, limit=3):
+        began = time.monotonic()
+        while not condition():
+            self.assertLess(time.monotonic() - began, limit)
+            time.sleep(.002)
+        return time.monotonic() - began
+
+    def test_belt_stops_with_the_board_at_the_centre_of_the_image(self):
+        self.line.boards = ["OK"]
+        belt = self.belt()
+        seen = []
+        original = belt.camera.board_offset
+        belt.camera.board_offset = lambda: seen.append(original()) or seen[-1]
+        self.assertIsNone(belt.feed())
+        self.assertEqual(self.line.motor.log, ["on", "off"])
+        # It was whole in view before, but the belt ran on to the centre.
+        self.assertTrue(any(v is not None and v < -.1 for v in seen), seen)
+        self.assertLess(abs(seen[-1]), belt.CENTER)
+        self.assertIsNone(belt.feed())                 # already there: no motion
+        self.assertEqual(self.line.motor.log, ["on", "off"])
+        belt.release()
+        self.assertEqual((self.line.motor.log, self.line.on_belt), (["on", "off"] * 2, None))
+
+    def test_fast_board_is_caught_when_it_crosses_the_centre_between_two_frames(self):
+        self.line.boards, self.line.start, self.line.step = ["OK"], -60, 35        # -25 mm, then +10 mm
+        belt = self.belt()
+        self.assertIsNone(belt.feed())
+        self.assertEqual(self.line.offset, 10)
+        self.assertEqual(self.line.motor.log, ["on", "off"])
+
+    def test_board_that_leaves_without_reaching_the_centre_stops_the_line(self):
+        self.line.on_belt, self.line.offset = "OK", 40                             # already past the centre
+        belt = self.belt()
+        with self.assertRaisesRegex(hw.DeviceFault, "지나갔습니다"):
+            belt.feed()
+        self.assertFalse(self.line.motor.running)
+
+    def test_partial_board_has_no_offset_and_the_axis_is_respected(self):
+        camera = FakeCamera(dict(CONFIG["camera"]), self.sleep)
+        camera.line = self.line
+        frame = camera.picture("OK", (230, -105, 4))
+        hw.locate_board(frame)                         # visible, but cut off
+        camera._frame = lambda: frame
+        self.assertIsNone(camera.board_offset())
+        frame = camera.picture("OK", (230, -25, 4))
+        across = camera.board_offset()
+        camera.config["belt_axis"] = "y"
+        self.assertTrue(across < -.08 and abs(camera.board_offset()) < .03)
+
+    def test_belt_timeout_operator_stop_and_slipping(self):
+        belt = self.belt(feed_timeout_s=.05)
+        with self.assertRaisesRegex(hw.DeviceFault, "중앙에 오지"):
+            belt.feed()
+        self.assertFalse(self.line.motor.running)
+        belt.stopping = lambda: True
+        self.assertIs(belt.feed(), False)
+        self.assertFalse(self.line.motor.running)
+        self.line.on_belt, self.line.slipping = "OK", True
+        with self.assertRaisesRegex(hw.DeviceFault, "배출한 뒤"):
+            belt.release()
+        self.assertFalse(self.line.motor.running)
+
+    def test_belt_cannot_restart_after_halt(self):
+        belt = self.belt()
+        belt.hub.run()
+        self.until(lambda: self.line.motor.running)
+        belt.halt("비상정지")
+        self.assertFalse(self.line.motor.running)          # confirmed by the Pi, not assumed
+        for action in (belt.feed, belt.release, belt.hub.run, belt.hub.renew):
+            with self.assertRaises(hw.DeviceFault):
+                action()
+        self.assertEqual(self.line.motor.log, ["on", "off"])
+        belt.ready()
+        belt.hub.run()
+        self.until(lambda: self.line.motor.running)
+
+    def test_belt_stops_when_the_camera_loop_hangs_although_the_server_still_answers(self):
+        hub = self.belt(fresh=.3).hub
+        hub.run()
+        began = time.monotonic()
+        while time.monotonic() - began < .7:               # renewed well past one period
+            hub.renew()
+            time.sleep(.02)
+        self.assertTrue(self.line.motor.running)
+        self.assertLess(self.until(lambda: not self.line.motor.running), .6)
+        with self.assertRaisesRegex(hw.DeviceFault, "카메라 확인"):
+            hub.renew()
+        time.sleep(.2)
+        self.assertEqual(self.line.motor.log, ["on", "off"])
+
+    def test_belt_stops_itself_without_answers_and_stays_stopped_when_they_return(self):
+        hub = self.belt(lease=.3).hub
+        hub.run()
+        self.until(lambda: self.line.motor.running)
+        hub.renew()
+        self.pi.config["port"] = 1                         # Wi-Fi gone
+        self.assertLess(self.until(lambda: not self.line.motor.running), .8)
+        self.pi.config["port"] = hub.server.server_port    # and back, while "run" is still wanted
+        time.sleep(.5)
+        self.assertEqual(self.line.motor.log, ["on", "off"])
+        with self.assertRaisesRegex(hw.DeviceFault, "스스로 멈췄"):
+            hub.renew()
+
+    def test_silent_pi_is_a_fault_and_fails_the_halt_in_time(self):
+        belt = self.belt()
+        belt.hub.run()
+        self.until(lambda: self.line.motor.running)
+        self.pi.unplug()
+        with self.assertRaisesRegex(hw.DeviceFault, "응답하지"):
+            while True:
+                belt.hub.renew()
+                time.sleep(.01)
+        began = time.monotonic()
+        with self.assertRaisesRegex(hw.DeviceFault, "응답하지"):
+            belt.halt("비상정지")
+        self.assertLess(time.monotonic() - began, 1.9)
+
+    def test_timed_run_ends_on_the_pi(self):
+        hub = self.belt().hub
+        hub.run(.3)
+        self.until(lambda: self.line.motor.running)
+        self.assertTrue(.2 < self.until(lambda: not self.line.motor.running) < .45)
+        self.until(hub.renew)
+        self.assertEqual(self.line.motor.log, ["on", "off"])
+
+    def test_slow_answer_does_not_start_the_belt_and_old_reports_are_ignored(self):
+        belt = pi.Belt(self.line.motor, .2)
+        state = {"id": "a", "run": True, "seconds": None}
+        self.assertFalse(belt.apply(state, time.monotonic() - .3))
+        self.assertEqual(self.line.motor.log, [])
+        hub = hw.BeltHub({**CONFIG["conveyor"], "port": 0}, "127.0.0.1")
+        self.addCleanup(hub.close)
+        report = lambda number, running: {"id": hub.id, "running": running, "finished": False, "boot": "b", "number": number}
+        hub.exchange(report(2, False))
+        hub.exchange(report(1, True))
+        self.assertFalse(hub.report["running"])
+        hub.exchange({**report(1, True), "boot": "restarted"})
+        self.assertTrue(hub.report["running"])
+
+    def test_wrong_token_is_refused_and_named(self):
+        with self.assertRaisesRegex(hw.DeviceFault, "16자"):
+            hw.BeltHub({**CONFIG["conveyor"], "token": "", "port": 0}, "127.0.0.1")
+        hub = hw.BeltHub({**CONFIG["conveyor"], "port": 0}, "127.0.0.1")
+        self.addCleanup(hub.close)
+        raspberry_pi(self, self.line, hub.server.server_port, token="wrong")
+        with self.assertRaisesRegex(hw.DeviceFault, "토큰"):
+            hub.connect(time.sleep, 1)
+        self.assertIsNone(hub.report)
+        with self.assertRaisesRegex(hw.DeviceFault, "포트"):
+            hw.BeltHub({**CONFIG["conveyor"], "port": hub.server.server_port}, "127.0.0.1")
+
+    def test_dobot_rejects_targets_outside_limits_before_moving(self):
+        arm = hw.DobotArm(self.link, CONFIG["dobot"], self.sleep, lambda: False)
+        arm.prepare()
+        sent = self.dobot.index
+        for target in ((300, 0), (230, 80), (45, 0), (float("nan"), 0)):
+            with self.assertRaises(hw.DeviceFault):
+                arm.sort(*target, 0)
+        self.assertEqual(self.dobot.index, sent)
+
+    def test_dobot_alarm_timeout_and_disconnect_become_faults(self):
+        config = {**CONFIG["dobot"], "move_timeout_s": .05}
+        arm = hw.DobotArm(self.link, config, self.sleep, lambda: False)
+        arm.prepare()
+        self.dobot.alarm = bytes([0, 0b100]) + bytes(14)
+        with self.assertRaisesRegex(hw.DeviceFault, "0x0A"):
+            arm.sort(230, 0, 0)
+        with self.assertRaisesRegex(hw.DeviceFault, "알람"):
+            arm.prepare()
+        self.dobot.alarm = bytes(16)
+        self.dobot.frozen = True
+        with self.assertRaisesRegex(hw.DeviceFault, "제시간"):
+            arm.sort(230, 0, 0)
+        self.dobot.broken = True
+        with self.assertRaisesRegex(hw.DeviceFault, "통신 오류"):
+            arm.halt("비상정지")
+
+    def test_corrupt_reply_is_not_accepted(self):
+        original = self.dobot.handle
+        self.dobot.handle = lambda data: (original(data), setattr(self.dobot, "out", self.dobot.out[:-1] + b"\x00"))
+        with self.assertRaisesRegex(hw.DeviceFault, "체크섬"):
+            self.link.pose()
+
+    def test_servo_torque_starts_from_present_position(self):
+        arm = self.arm()
+        arm.verify()
+        arm.hold()
+        self.assertEqual(self.servos.max_jump, 0)      # the stale goal of 4000 was never followed
+        self.assertTrue(all(m[40] for m in self.servos.memory.values()))
+
+    def test_arm_transfer_detects_held_board_and_empty_grip(self):
+        arm = self.arm(speed_ticks_s=4000)
+        arm.prepare()
+        self.servos.max_jump = 0
+        self.servos.blocked_at = 1700
+        self.assertTrue(arm.transfer())
+        # Motion is streamed in small steps, never as one far goal.
+        self.assertLess(self.servos.max_jump, 4000 * hw.SoArm.PERIOD * 1.7)
+        self.servos.blocked_at = None
+        self.assertFalse(arm.transfer())
+        self.assertEqual(arm.state, "파지 실패")
+
+    def test_arm_collision_overload_and_changed_homing(self):
+        arm = self.arm()
+        arm.prepare()
+        self.servos.stuck = True
+        with self.assertRaises(hw.DeviceFault):
+            arm.transfer()
+        self.servos.stuck = False
+        self.servos.error = 32
+        with self.assertRaisesRegex(hw.DeviceFault, "과부하"):
+            arm.transfer()
+        self.servos.error = 0
+        self.servos.put(3, 31, 999)
+        with self.assertRaisesRegex(hw.DeviceFault, "teach"):
+            self.arm().prepare()
+
+    def test_arm_halt_freezes_and_keeps_torque(self):
+        arm = self.arm(speed_ticks_s=200)
+        arm.wait = time.sleep
+        arm.hold()
+        failures = []
+
+        def move():
+            try:
+                arm._pose("drop")
+            except hw.DeviceFault as error:
+                failures.append(error)
+        thread = Thread(target=move)
+        thread.start()
+        time.sleep(.15)
+        arm.halt("비상정지")
+        frozen = [self.servos.get(i, 56) for i in range(1, 7)]
+        thread.join(2)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(frozen, [self.servos.get(i, 56) for i in range(1, 7)])
+        self.assertTrue(all(m[40] for m in self.servos.memory.values()))
+
+    def test_turtlebot_load_count_delivery_and_failures(self):
+        ros = FakeRos()
+        bot = hw.TurtleBot(ros, CONFIG["agv"], self.sleep)
+        for _ in range(2):
+            bot.confirm_load()
+        self.assertEqual(ros.loads, [1, 2])
+        with self.assertRaisesRegex(hw.DeviceFault, "적재함"):
+            bot.deliver_if_full()
+        bot.config = {**CONFIG["agv"], "deliver": True, "unload_pose": [1, 2, 0], "unload_wait_s": 0}
+        bot.deliver_if_full()
+        self.assertEqual((ros.goals, bot.loaded, bot.trips, ros.loads[-1]), ([[1, 2, 0], [0, 0, 0]], 0, 1, 0))
+        for handle, text in ((Handle(accepted=False), "거부"), (Handle(status=6), "실패")):
+            ros.next = lambda: Future(handle)
+            with self.assertRaisesRegex(hw.DeviceFault, text):
+                bot._drive([0, 0, 0])
+
+    def test_turtlebot_goal_is_cancelled_even_if_accepted_after_the_halt(self):
+        ros = FakeRos()
+        bot = hw.TurtleBot(ros, {**CONFIG["agv"], "deliver": True}, self.sleep)
+        late, running = Future(done=False), Handle(done=False)
+        for future, handle, accept_late in ((late, Handle(), True), (Future(running), running, False)):
+            ros.next = lambda: future
+            stopped = Event()
+
+            def wait(seconds):
+                if stopped.is_set():
+                    raise RuntimeError("stopped")
+                time.sleep(.002)
+            bot.wait, bot.halted = wait, False
+            thread = Thread(target=lambda: self.assertRaises(RuntimeError, bot._drive, [0, 0, 0]))
+            thread.start()
+            time.sleep(.03)
+            stopped.set()
+            bot.halt("비상정지")
+            thread.join(2)
+            if accept_late:
+                future.finish(handle)
+            self.assertGreaterEqual(handle.cancelled, 1)
+        self.assertGreater(ros.stops, 0)
+
+
+class ConfigTests(TestCase):
+    def test_example_is_refused_until_measured_and_checked(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / hw.CONFIG_NAME
+            with self.assertRaisesRegex(hw.DeviceFault, "없습니다"):
+                hw.load_config(temp)
+            path.write_text((Path(hw.__file__).parent / "pcb_line_devices.example.json").read_text(encoding="utf-8"))
+            with self.assertRaisesRegex(hw.DeviceFault, "dobot.belt_z_mm"):
+                hw.load_config(temp)
+            self.assertIn("dobot", hw.load_config(temp, motion=False))
+            path.write_text(json.dumps({**CONFIG, "workspace_checked": False}))
+            with self.assertRaisesRegex(hw.DeviceFault, "workspace_checked"):
+                hw.load_config(temp)
+            path.write_text(json.dumps({**CONFIG, "camera": {**CONFIG["camera"], "belt_axis": "left"}}))
+            with self.assertRaisesRegex(hw.DeviceFault, "belt_axis"):
+                hw.load_config(temp)
+            path.write_text(json.dumps(CONFIG))
+            self.assertEqual(hw.load_config(temp), CONFIG)
+
+
+class HardwareLineTests(TestCase):
+    """The whole controller on emulated devices."""
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        weights = self.root / "runs/pcb/HRIPCB/finetune/weights/best.pt"
+        weights.parent.mkdir(parents=True)
+        weights.write_bytes(b"fixture")
+        pointer = self.root / ".pcb_lab/HRIPCB/finetune.json"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text(json.dumps({"weights": weights.relative_to(self.root).as_posix()}))
+        self.config = copy.deepcopy(CONFIG)
+        self.world = Line()
+        self.dobot, self.servos, self.ros = FakeDobot(self.world), FakeServos(self.world), FakeRos()
+        self.servos.blocked_at = 1700
+        simulated_calibration(np.random.default_rng(1)).save(self.root / ".pcb_lab/line/calibration.json")
+        hw.taught_path(self.root).write_text(json.dumps(taught()))
+        FakeCamera.line = self.world
+        self.motor = self.world.motor
+        self.config["conveyor"]["port"] = free_port()
+        self.pi = raspberry_pi(self, self.world, self.config["conveyor"]["port"])
+        predictions = PredictionService(self.root)
+
+        def opened(port, baudrate):
+            serial = self.dobot if baudrate == 115200 else self.servos
+            serial.closed = False
+            return serial
+        for patcher in (patch.object(hw.BeltHub, "FRESH_S", 5), patch.object(hw, "open_serial", side_effect=opened), patch.object(hw, "RealSense", FakeCamera),
+                        patch.object(hw, "RosLink", side_effect=lambda: self.ros),
+                        patch.object(predictions, "run_model", side_effect=fake_model)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.line = LineController(self.root, predictions)
+
+    def tearDown(self):
+        self.line.shutdown()
+        self.temp.cleanup()
+
+    def start(self, boards, **options):
+        (self.root / hw.CONFIG_NAME).write_text(json.dumps(self.config))
+        self.world.boards = list(boards)
+        self.line.start({"mode": "hardware", "count": len(boards), "area_clear": True, **options})
+
+    def finish(self):
+        self.line.thread.join(40)
+        self.assertFalse(self.line.thread.is_alive())
+
+    def test_good_and_bad_boards_with_one_failed_pick(self):
+        self.world.pick_failures = 1
+        self.start(["NG", "OK"])
+        self.finish()
+        snapshot = self.line.snapshot()
+        self.assertEqual((snapshot["state"], snapshot["message"]), ("IDLE", "모든 사이클을 완료했습니다."))
+        self.assertEqual([c["route"] for c in self.line.cycles], ["불량함", "TurtleBot3"])
+        self.assertEqual(self.line.cycles[0]["retries"], {"judge": 0, "pick": 1, "grip": 0})
+        self.assertIsNone(snapshot["summary"]["judge_accuracy"])
+        self.assertFalse(snapshot["simulated"])
+        self.assertGreater(self.line.cycles[0]["cycle_s"], .1)
+        # Both photos are in the server's upload history, with the untouched full-size original.
+        predictions = self.line.inspector.predictions
+        uploads = predictions.history()["records"]
+        self.assertEqual([(u["filename"], u["verdict"], u["source"]) for u in uploads],
+                         [("PCB-0001_NG.jpg", "NG", "line"), ("PCB-0002_OK.jpg", "OK", "line")])
+        self.assertEqual([u["detection_count"] > 0 for u in uploads], [True, False])
+        self.assertEqual([c["original_url"] for c in snapshot["cycles"]], [u["original_url"] for u in uploads])
+        for upload in uploads:
+            for url in (upload["original_url"], upload["annotated_url"]):
+                with Image.open(predictions.image_path(url)) as photo:
+                    self.assertEqual(photo.size, (1920, 1080))
+        self.assertEqual(self.ros.loads, [1])
+        self.assertTrue(self.dobot.closed and self.servos.closed)
+        self.assertEqual((self.motor.running, self.dobot.suction), (False, False))
+        # Ports are closed now; an emergency stop must not report dead devices.
+        self.assertNotIn("전원", self.line.estop()["message"])
+        self.assertEqual(self.line.reset()["state"], "IDLE")
+
+    def test_refuses_without_confirmation_settings_or_calibration(self):
+        with self.assertRaisesRegex(InferenceError, "작업 반경"):
+            self.start(["OK"], area_clear=False)
+        self.config["workspace_checked"] = False
+        with self.assertRaisesRegex(InferenceError, "workspace_checked"):
+            self.start(["OK"])
+        self.config["workspace_checked"] = True
+        (self.root / ".pcb_lab/line/calibration.json").unlink()
+        with self.assertRaisesRegex(InferenceError, "캘리브레이션"):
+            self.start(["OK"])
+        self.assertEqual(self.dobot.log, [])
+
+    def wait_for(self, condition):
+        limit = time.time() + 15
+        while not condition():
+            self.assertLess(time.time(), limit, (self.line.state, self.line.message))
+            time.sleep(.005)
+
+    def test_emergency_stop_while_the_belt_runs_then_recover(self):
+        self.world.approach = 10 ** 9
+        self.start(["OK"])
+        self.wait_for(lambda: self.motor.running)
+        self.assertEqual(self.line.estop()["state"], "ESTOP")
+        self.assertFalse(self.motor.running)
+        self.assertIn((242, 1), self.dobot.log)
+        self.finish()
+        self.assertFalse(self.motor.running)
+        self.assertEqual(self.line.reset()["state"], "IDLE")
+        self.assertTrue(self.dobot.closed)
+
+    def test_dead_device_is_reported_and_others_still_stop(self):
+        self.world.approach = 10 ** 9
+        self.start(["OK"])
+        self.wait_for(lambda: self.motor.running)
+        self.servos.broken = True
+        message = self.line.estop()["message"]
+        self.assertIn("SO-ARM101", message)
+        self.assertIn("전원", message)
+        self.assertFalse(self.motor.running)
+        self.assertEqual(self.ros.stops > 1, True)
+
+    def test_operator_stop_while_waiting_and_unplugged_dobot(self):
+        self.world.approach = 10 ** 9
+        self.start(["OK"])
+        self.wait_for(lambda: self.motor.running)
+        self.line.stop()
+        self.finish()
+        self.assertEqual((self.line.state, self.line.cycles, self.motor.running), ("IDLE", [], False))
+        self.start(["OK"])
+        self.wait_for(lambda: self.motor.running)
+        self.dobot.broken = True
+        self.pi.config["token"] = "changed"            # the laptop hears nothing from the Pi any more
+        self.finish()
+        self.assertEqual(self.line.state, "ERROR")
+        self.assertIn("전원을 끄세요", self.line.message)
+        with self.assertRaisesRegex(InferenceError, "복구 실패"):
+            self.line.reset()
+        self.dobot.broken, self.pi.config["token"] = False, CONFIG["conveyor"]["token"]
+        self.assertEqual(self.line.reset()["state"], "IDLE")
+        self.assertFalse(self.motor.running)
+
+    def test_disabled_arm_and_turtlebot(self):
+        self.config["arm"]["enabled"] = self.config["agv"]["enabled"] = False
+        self.start(["OK"])
+        self.finish()
+        self.assertEqual(self.line.state, "IDLE")
+        self.assertEqual(self.line.cycles[0]["route"], "컨베이어 끝단")
+        self.assertEqual(self.ros.loads, [])

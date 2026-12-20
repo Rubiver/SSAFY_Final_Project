@@ -1,0 +1,12 @@
+# Ubuntu 22.04, Python 3.10, ROS 2 Humble, NVIDIA GPU. See README_PCB_LINE.md.
+# ROS 2 Humble messages are compiled for NumPy 1.x, and OpenCV 4.12+ requires NumPy 2.
+numpy>=1.23,<2
+opencv-python>=4.8,<4.12
+torch
+torchvision
+ultralytics>=8.4.0,<9
+matplotlib>=3.8
+PyYAML>=6.0
+Pillow>=10.0
+pyserial>=3.5
+pyrealsense2>=2.54

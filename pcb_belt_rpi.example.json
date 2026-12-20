@@ -1,0 +1,10 @@
+{
+  "laptop": null,
+  "port": 8770,
+  "token": null,
+  "pwm_pin": null,
+  "pwm_hz": 1000,
+  "duty_percent": null,
+  "on_pins": [],
+  "low_pins": []
+}

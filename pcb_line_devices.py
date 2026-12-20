@@ -1,0 +1,1261 @@
+"""Hardware drivers for the sorting line. Target: Ubuntu 22.04, Python 3.10, ROS 2 Humble.
+
+Each class has the methods of its simulated counterpart in pcb_line_sim.py.
+
+  python pcb_line_devices.py check        # connect and read every device, no motion
+  python pcb_line_devices.py snapshot     # save one camera frame
+  python pcb_line_devices.py pose         # current Dobot coordinates (for calibration markers)
+  python pcb_line_devices.py teach        # record the SO-ARM101 poses by hand
+  python pcb_line_devices.py home         # Dobot homing          (moves the robot)
+  python pcb_line_devices.py belt|pick|arm --repeat N            (moves the robot)
+
+Protocol sources: Dobot Communication Protocol V1.1.5 (2019-08-05); Feetech STS register table and
+packet format from LeRobot v0.4.0 and scservo_sdk. The conveyor motor runs on a Raspberry Pi (pcb_belt_rpi.py). None of this has run on real equipment yet.
+"""
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import RLock, Thread
+import argparse
+import hmac
+import json
+import math
+import socket
+import struct
+import time
+import uuid
+
+from pcb_inference import InferenceError
+from pcb_line_vision import BoardNotFound, Calibration, locate_board, locate_on_belt, state_dir
+
+ROOT = Path(__file__).resolve().parent
+CONFIG_NAME = "pcb_line_devices.json"
+
+
+class DeviceFault(InferenceError):
+    """A device refused, timed out or lost its connection. The controller stops the line."""
+    def __init__(self, message):
+        super().__init__(message, 503)
+
+
+# --- Configuration -----------------------------------------------------------------------
+
+def _missing(value, path=""):
+    if value is None:
+        return [path]
+    if isinstance(value, dict):
+        if value.get("enabled") is False:
+            return []
+        return [p for k, v in value.items() if not k.startswith("_")
+                for p in _missing(v, f"{path}.{k}" if path else k)]
+    if isinstance(value, list):
+        return [p for i, v in enumerate(value) for p in _missing(v, f"{path}[{i}]")]
+    return []
+
+
+def load_config(root=ROOT, motion=True):
+    """Read the device settings. Motion needs every measured value and an explicit check mark."""
+    path = Path(root) / CONFIG_NAME
+    if not path.is_file():
+        raise DeviceFault(f"{CONFIG_NAME}이 없습니다. pcb_line_devices.example.json을 복사해 값을 채우세요.")
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+        for section in ("dobot", "conveyor", "camera", "arm", "agv"):
+            config[section]
+    except (ValueError, KeyError, TypeError) as error:
+        raise DeviceFault(f"{CONFIG_NAME}을 읽을 수 없습니다: {error}") from error
+    if not motion:
+        return config
+    missing = _missing(config)
+    if missing:
+        raise DeviceFault(f"{CONFIG_NAME}에서 아직 측정하지 않은 값: {', '.join(missing)}")
+    if config.get("workspace_checked") is not True:
+        raise DeviceFault(f"좌표와 작업 범위를 실측한 뒤 {CONFIG_NAME}의 workspace_checked를 true로 바꾸세요.")
+    dobot = config["dobot"]
+    if not dobot["belt_z_mm"] < dobot["travel_z_mm"]:
+        raise DeviceFault("dobot.travel_z_mm은 belt_z_mm보다 높아야 합니다.")
+    if config["camera"]["belt_axis"] not in ("x", "y"):
+        raise DeviceFault('camera.belt_axis는 화면에서 보드가 좌우로 움직이면 "x", 위아래로 움직이면 "y"입니다.')
+    return config
+
+
+def open_serial(port, baudrate):
+    try:
+        import serial
+    except ImportError as error:
+        raise DeviceFault("pyserial이 없습니다. requirements-line-ubuntu.txt를 설치하세요.") from error
+    try:
+        # exclusive: a second process on the same port would interleave robot commands.
+        return serial.Serial(port, baudrate, timeout=0.3, write_timeout=0.3, exclusive=True)
+    except (OSError, ValueError) as error:
+        raise DeviceFault(f"시리얼 포트를 열 수 없습니다: {port} ({error})") from error
+
+
+class Device:
+    name = ""
+
+    def __init__(self, wait):
+        self.wait, self.state = wait, "대기"
+
+    def halt(self, reason):
+        self.state = reason
+
+    def ready(self):
+        self.state = "대기"
+
+    def close(self):
+        pass
+
+
+class Disabled(Device):
+    """Stands in for a device switched off in the settings; its step always succeeds."""
+    destination = "컨베이어 끝단"
+
+    def __init__(self, wait, name):
+        super().__init__(wait)
+        self.name = name
+        self.ready()
+
+    def ready(self):
+        self.state = "사용 안 함"
+
+    def transfer(self):
+        return True
+
+    def confirm_load(self):
+        pass
+
+    deliver_if_full = confirm_load
+
+
+# --- Dobot Magician: arm and suction cup on USB ------------------------------------------
+
+class DobotLink:
+    """Frames: AA AA, length, id, ctrl, parameters, checksum. ctrl bit 0 = write, bit 1 = queued."""
+    READ, WRITE, QUEUED = 0x00, 0x01, 0x03
+
+    def __init__(self, serial):
+        self.serial, self.lock = serial, RLock()
+
+    @staticmethod
+    def frame(command, ctrl, params=b""):
+        payload = bytes([command, ctrl]) + params
+        return b"\xaa\xaa" + bytes([len(payload)]) + payload + bytes([-sum(payload) & 0xFF])
+
+    def _exactly(self, count):
+        data = self.serial.read(count)
+        if len(data) != count:
+            raise DeviceFault("Dobot이 응답하지 않습니다. 전원과 USB 연결을 확인하세요.")
+        return data
+
+    def call(self, command, ctrl=READ, params=b""):
+        """Send one frame and return the reply parameters. The lock covers one exchange only,
+        so an emergency stop from another thread waits for a single reply at most."""
+        with self.lock:
+            try:
+                self.serial.reset_input_buffer()
+                self.serial.write(self.frame(command, ctrl, params))
+                for _ in range(64):
+                    if self._exactly(1) != b"\xaa":
+                        continue
+                    if self._exactly(1) != b"\xaa":
+                        continue
+                    length = self._exactly(1)[0]
+                    payload = self._exactly(length)
+                    if self._exactly(1)[0] != -sum(payload) & 0xFF:
+                        raise DeviceFault("Dobot 응답의 체크섬이 맞지 않습니다.")
+                    if payload[:1] == bytes([command]):
+                        return payload[2:]
+            except OSError as error:               # includes serial.SerialException
+                raise DeviceFault(f"Dobot 통신 오류: {error}") from error
+            raise DeviceFault("Dobot 응답을 해석할 수 없습니다.")
+
+    def queue(self, command, params):
+        return int.from_bytes(self.call(command, self.QUEUED, params)[:8], "little")
+
+    def pose(self):
+        """x, y, z, r in millimetres and degrees, then the four joint angles."""
+        return struct.unpack("<8f", self.call(10)[:32])
+
+    def alarms(self):
+        data = self.call(20)
+        return [i * 8 + bit for i, byte in enumerate(data) for bit in range(8) if byte >> bit & 1]
+
+    def clear_alarms(self):
+        self.call(21, self.WRITE)
+
+    def start_queue(self):
+        self.call(245, self.WRITE)                 # drop anything left from an earlier session
+        self.call(240, self.WRITE)
+
+    def force_stop(self):
+        self.call(242, self.WRITE)
+        self.call(245, self.WRITE)
+
+    def queue_index(self):
+        return int.from_bytes(self.call(246)[:8], "little")
+
+    def suction(self, on):
+        self.call(62, self.WRITE, bytes([1, bool(on)]))
+
+
+class DobotArm(Device):
+    name = "Dobot Magician"
+    JOINT_MOVE, LINEAR_MOVE = 1, 2
+    ARRIVED_MM = 1.5
+
+    def __init__(self, link, config, wait, board_visible):
+        super().__init__(wait)
+        self.link, self.config, self.board_visible = link, config, board_visible
+        self.halted = False
+        self.last = None
+
+    def _check(self, x, y, z):
+        for axis, value in zip("xyz", (x, y, z)):
+            low, high = self.config["limits_mm"][axis]
+            if not low <= value <= high:
+                raise DeviceFault(f"Dobot 허용 범위를 벗어난 목표입니다: {axis}={value:.1f} (허용 {low}~{high} mm)")
+        from pcb_line_sim import dobot_ik
+        try:
+            return dobot_ik(x, y, z)
+        except ValueError as error:
+            raise DeviceFault(str(error)) from error
+
+    def _move(self, x, y, z, mode):
+        self._check(x, y, z)
+        with self.link.lock:
+            if self.halted:
+                raise DeviceFault("정지 상태에서는 Dobot을 움직일 수 없습니다.")
+            index = self.link.queue(84, struct.pack("<B4f", mode, x, y, z, 0.0))
+        limit = time.monotonic() + self.config["move_timeout_s"]
+        while True:
+            self.wait(0.03)
+            alarms = self.link.alarms()
+            if alarms:
+                raise DeviceFault(f"Dobot 알람 발생: 코드 {', '.join(f'0x{a:02X}' for a in alarms)}")
+            # The index alone is not trusted: it restarts when the queue is cleared.
+            if self.link.queue_index() >= index and math.dist(self.link.pose()[:3], (x, y, z)) < self.ARRIVED_MM:
+                return
+            if time.monotonic() > limit:
+                raise DeviceFault("Dobot이 제시간에 목표에 도착하지 못했습니다.")
+
+    def _retreat(self):
+        """Rise straight up first, then cross to the bin, which is outside the camera view."""
+        x, y, z = self.link.pose()[:3]
+        bin_x, bin_y, _ = self.config["reject_bin_mm"]
+        travel = self.config["travel_z_mm"]
+        if z < travel - self.ARRIVED_MM:
+            self._move(x, y, travel, self.LINEAR_MOVE)
+        self._move(bin_x, bin_y, travel, self.JOINT_MOVE)
+
+    def prepare(self):
+        alarms = self.link.alarms()
+        if alarms:
+            raise DeviceFault(f"Dobot 알람이 남아 있습니다: {alarms}. 원인을 확인하고 복구한 뒤 시작하세요.")
+        ratio = float(self.config["speed_percent"])
+        self.link.call(83, self.link.WRITE, struct.pack("<2f", ratio, ratio))
+        self.link.start_queue()
+        self._retreat()
+
+    def sort(self, x, y, angle):
+        """Pick the board at x, y. The cup has no vacuum sensor, so the camera confirms the pick."""
+        belt, travel = self.config["belt_z_mm"], self.config["travel_z_mm"]
+        bin_x, bin_y, bin_z = self.config["reject_bin_mm"]
+        joints = [self._check(*p) for p in ((x, y, travel), (x, y, belt), (bin_x, bin_y, travel), (bin_x, bin_y, bin_z))]
+        self.last = {"target_mm": [x, y], "joints_deg": [list(j) for j in joints], "error_mm": None}
+        self.state = "하강 · 흡착"
+        self._move(x, y, travel, self.JOINT_MOVE)
+        self._move(x, y, belt, self.LINEAR_MOVE)
+        self.link.suction(True)
+        self.wait(self.config["suction_wait_s"])
+        self._move(x, y, travel, self.LINEAR_MOVE)
+        self.state = "불량함 이송"
+        self._move(bin_x, bin_y, travel, self.JOINT_MOVE)
+        if self.board_visible():
+            self.link.suction(False)
+            self.state = "흡착 실패"
+            return False
+        self._move(bin_x, bin_y, bin_z, self.LINEAR_MOVE)
+        self.link.suction(False)
+        self.wait(self.config["suction_wait_s"])
+        self._move(bin_x, bin_y, travel, self.LINEAR_MOVE)
+        self.state = "대기"
+        return True
+
+    def halt(self, reason):
+        """Stop the motion. Suction keeps its state so a held board does not fall."""
+        self.halted = True
+        self.link.force_stop()
+        self.state = reason
+
+    def ready(self):
+        self.link.force_stop()
+        self.link.suction(False)
+        self.link.clear_alarms()
+        self.halted = False
+        super().ready()
+
+    def close(self):
+        self.link.serial.close()
+
+
+# --- Conveyor: motor on a Raspberry Pi, board detection by the camera ----------------------
+
+class BeltHandler(BaseHTTPRequestHandler):
+    """The only thing the local network can reach: the Pi reports, and gets the wanted state."""
+    timeout = 2
+    disable_nagle_algorithm = True                 # headers and body are two small writes
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        token = self.headers.get("X-Belt-Token", "").encode("latin-1", "replace")
+        status, reply = 200, None
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if 0 < length <= 1000 else b""
+            if self.path != "/belt":
+                status, reply = 404, {"error": "없는 주소입니다."}
+            elif not hmac.compare_digest(token, self.server.hub.token):
+                self.server.hub.rejected = True
+                status, reply = 403, {"error": "토큰이 다릅니다."}
+            else:
+                reply = self.server.hub.exchange(json.loads(body))
+        except (ValueError, KeyError, TypeError):
+            status, reply = 400, {"error": "보고 내용을 읽을 수 없습니다."}
+        except OSError:
+            return
+        data = json.dumps(reply, ensure_ascii=False).encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass                                   # the Pi gave up on this answer and asks again
+
+
+class BeltServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")    # see LocalDashboardServer
+
+
+class BeltHub:
+    """The wanted belt state, and what pcb_belt_rpi.py last reported about the real one.
+
+    Each run has a new id and the Pi starts an id only once. So a report of this id that says
+    "not running" stays true, however late it arrives.
+    """
+    FRESH_S = 0.5                                  # "run" is withdrawn unless the controller renews it
+    SILENT_S = 1.0                                 # the belt has stopped itself long before this
+    CONFIRM_S = 1.5                                # below the 2 s the controller waits for all devices
+
+    def __init__(self, config, host=""):
+        token = config["token"]
+        if not (isinstance(token, str) and token.isascii() and len(token) >= 16):
+            raise DeviceFault("conveyor.token은 영문·숫자 16자 이상이어야 합니다.")
+        self.token, self.lock = token.encode(), RLock()
+        self.id, self.wanted, self.seconds, self.halted = uuid.uuid4().hex, False, None, False
+        self.renewed = self.ordered = 0.0
+        self.report, self.reported, self.rejected = None, -math.inf, False
+        self.gaps = deque(maxlen=200)              # seconds between reports, for the check command
+        try:
+            self.server = BeltServer((host, config["port"]), BeltHandler)
+        except OSError as error:
+            raise DeviceFault(f"벨트 상태 포트 {config['port']}를 열 수 없습니다. 다른 라인이나 점검 명령이 실행 중인지 "
+                              f"확인하세요: {error}") from error
+        self.server.hub = self
+        Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True, name="belt-hub").start()
+
+    def close(self):
+        with self.lock:
+            self.wanted = False
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _expire(self, now):
+        # This server would keep answering "run" even if the loop that watches the camera hung.
+        if self.wanted and now - self.renewed > self.FRESH_S:
+            self.wanted = False
+
+    def exchange(self, report):
+        report = {key: report[key] for key in ("id", "running", "finished", "boot", "number")}
+        with self.lock:
+            now, last = time.monotonic(), self.report
+            if not (last and last["boot"] == report["boot"] and report["number"] <= last["number"]):
+                self.gaps.append(now - self.reported)
+                self.report, self.reported = report, now
+            self._expire(now)
+            return {"id": self.id, "run": self.wanted, "seconds": self.seconds}
+
+    def run(self, seconds=None):
+        with self.lock:
+            # Checked under the lock so a late start cannot follow an emergency stop.
+            if self.halted:
+                raise DeviceFault("정지 상태에서는 컨베이어를 움직일 수 없습니다.")
+            self.id, self.wanted, self.seconds = uuid.uuid4().hex, True, seconds
+            self.renewed = self.ordered = time.monotonic()
+
+    def renew(self):
+        """Keep the belt running. True once a timed run has finished."""
+        with self.lock:
+            now = time.monotonic()
+            self._expire(now)
+            if not self.wanted:
+                raise DeviceFault("정지 상태입니다." if self.halted else
+                                  "카메라 확인이 늦어져 벨트를 멈췄습니다. 노트북 부하를 확인하세요.")
+            self.renewed = now
+            if now - self.reported > self.SILENT_S:
+                raise DeviceFault(self._silence())
+            if self.report["id"] != self.id:
+                if now - self.ordered > self.SILENT_S:
+                    raise DeviceFault("라즈베리파이가 벨트를 시작하지 않았습니다.")
+            elif self.report["finished"]:
+                self.wanted = False
+                return True
+            elif not self.report["running"]:
+                raise DeviceFault("Wi-Fi 연결이 끊겨 벨트가 스스로 멈췄습니다.")
+            return False
+
+    def stop(self, halt=False):
+        """Withdraw the run and return only when the Pi reports a belt at rest."""
+        with self.lock:
+            self.wanted, self.halted = False, self.halted or halt
+            began = time.monotonic()
+        while True:
+            with self.lock:
+                if self.reported > began and self.report["id"] == self.id and not self.report["running"]:
+                    return
+            if time.monotonic() - began > self.CONFIRM_S:
+                raise DeviceFault(self._silence())
+            time.sleep(0.005)
+
+    def connect(self, wait, seconds=5):
+        """Wait for the first report; the Pi looks for the laptop twice a second."""
+        limit = time.monotonic() + seconds
+        while self.report is None:
+            if time.monotonic() > limit:
+                raise DeviceFault(self._silence())
+            wait(0.02)
+
+    def _silence(self):
+        if self.report is None and self.rejected:
+            return "라즈베리파이의 토큰이 conveyor.token과 다릅니다."
+        return "라즈베리파이가 응답하지 않습니다. 전원, Wi-Fi, 라즈베리파이에 적은 노트북 IP를 확인하세요."
+
+
+class Conveyor(Device):
+    """There is no sensor on the belt: the camera sees the board arrive.
+
+    The run is renewed from the same loop that looks at the camera. A frozen camera, program or
+    network therefore stops the belt too.
+    """
+    name = "컨베이어 (라즈베리파이)"
+    CONFIRM = 2                                    # frames in a row, so one flicker cannot stop the belt
+    CENTER = 0.03                                  # order the stop this near the centre; the belt runs on a little
+    RESTING = 0.15                                 # a board already this near is photographed where it lies
+
+    def __init__(self, hub, camera, config, wait, stopping=lambda: False):
+        super().__init__(wait)
+        self.hub, self.camera, self.config, self.stopping = hub, camera, config, stopping
+
+    def prepare(self):
+        self.hub.connect(self.wait)
+        self.hub.stop()
+
+    def feed(self):
+        """Run until the board reaches the centre of the image, then stop and let it settle.
+
+        False means the operator asked to stop before a board arrived.
+        """
+        self.state = "투입 중"
+        self.camera.flush()
+        offset = self.camera.board_offset()
+        if offset is None or abs(offset) > self.RESTING:
+            limit = time.monotonic() + self.config["feed_timeout_s"]
+            self.hub.run()
+            seen, lost, last = 0, 0, None
+            while seen < self.CONFIRM:
+                if self.stopping():
+                    self.hub.stop()
+                    self.state = "대기"
+                    return False
+                if time.monotonic() > limit:
+                    self.hub.stop()
+                    raise DeviceFault(f"{self.config['feed_timeout_s']}초 동안 보드가 화면 중앙에 오지 않았습니다. "
+                                      "보드 투입, 카메라 화면(roi), 벨트 움직임을 확인하세요.")
+                self.wait(0)
+                offset = self.camera.board_offset()
+                if offset is None:
+                    seen, lost = 0, lost + 1
+                    if last is not None and lost >= self.CONFIRM:
+                        self.hub.stop()
+                        raise DeviceFault("보드가 화면 중앙에서 멈추지 못하고 지나갔습니다. 벨트 속도를 낮추세요.")
+                else:
+                    lost = 0
+                    if last is not None and last * offset < 0:
+                        seen = self.CONFIRM        # crossed the centre between two frames
+                    else:
+                        seen = seen + 1 if abs(offset) <= self.CENTER else 0
+                    last = offset
+                self.hub.renew()
+            self.hub.stop()
+        self.state = "정지 · 카메라 확인"
+        self.wait(0.4)
+        self.camera.flush()
+        if self.camera.board_offset() is None:
+            # A board cut off by the image edge could hide its defect and pass as good.
+            raise DeviceFault("벨트가 멈춘 뒤 보드가 화면을 벗어났습니다. 벨트 속도를 낮추거나 roi를 넓히세요.")
+
+    def release(self):
+        """Move a good board from the camera to the end stopper. The Pi ends the run on time."""
+        self.state = "배출 중"
+        seconds = self.config["release_mm"] / self.config["speed_mm_s"]
+        self.hub.run(seconds)
+        limit = time.monotonic() + seconds + 2
+        while not self.hub.renew():
+            if time.monotonic() > limit:
+                raise DeviceFault("라즈베리파이가 배출을 제시간에 끝내지 않았습니다.")
+            self.wait(0.05)
+        self.camera.flush()
+        if self.camera.board_offset() is not None:
+            # Otherwise the next cycle would judge the same board again.
+            raise DeviceFault("배출한 뒤에도 보드가 카메라 아래에 있습니다. 벨트와 release_mm을 확인하세요.")
+        self.state = "정지 · 끝단 도착"
+
+    def halt(self, reason):
+        self.hub.stop(halt=True)
+        self.state = reason
+
+    def ready(self):
+        self.hub.stop()
+        self.hub.halted = False
+        super().ready()
+
+    def close(self):
+        self.hub.close()
+
+
+# --- RealSense D435i ---------------------------------------------------------------------
+
+class RealSense(Device):
+    name = "카메라 (D435i)"
+    EDGE_MARGIN = 0.01                             # fraction of the frame width
+    calibration = None
+
+    def __init__(self, config, wait):
+        super().__init__(wait)
+        try:
+            import pyrealsense2 as rs
+        except ImportError as error:
+            raise DeviceFault("pyrealsense2가 없습니다. requirements-line-ubuntu.txt를 설치하세요.") from error
+        self.config, self.pipeline = config, rs.pipeline()
+        stream = rs.config()
+        if config["serial"]:
+            stream.enable_device(config["serial"])
+        stream.enable_stream(rs.stream.color, config["width"], config["height"], rs.format.rgb8, config["fps"])
+        try:
+            sensor = self.pipeline.start(stream).get_device().first_color_sensor()
+            # Fixed exposure and white balance keep the verdict from drifting with the room light.
+            sensor.set_option(rs.option.enable_auto_exposure, 0)
+            sensor.set_option(rs.option.exposure, config["exposure"])
+            sensor.set_option(rs.option.enable_auto_white_balance, 0)
+            sensor.set_option(rs.option.white_balance, config["white_balance"])
+        except RuntimeError as error:
+            raise DeviceFault(f"D435i를 시작할 수 없습니다. USB 3 포트와 해상도를 확인하세요: {error}") from error
+
+    def capture(self):
+        """Return a fresh RGB frame; buffered frames may still show the moving board."""
+        return self.burst(1)[0]
+
+    def burst(self, count):
+        """Consecutive fresh frames of a board at rest."""
+        self.state = "촬영"
+        self.flush()
+        frames = [self._frame() for _ in range(count)]
+        self.state = "대기"
+        return frames
+
+    def flush(self):
+        for _ in range(4):
+            self._frame()
+
+    def _frame(self):
+        import numpy as np
+        try:
+            frames = self.pipeline.wait_for_frames(2000)
+        except RuntimeError as error:
+            raise DeviceFault(f"D435i에서 프레임을 받지 못했습니다: {error}") from error
+        frame = np.asanyarray(frames.get_color_frame().get_data()).copy()
+        if self.config["roi"]:
+            # Grey out the surroundings but keep the pixel coordinates used by the calibration.
+            x0, y0, x1, y1 = self.config["roi"]
+            masked = np.full_like(frame, 60)
+            masked[y0:y1, x0:x1] = frame[y0:y1, x0:x1]
+            frame = masked
+        return frame
+
+    def locate(self):
+        """Robot coordinates of the board right now, from a fresh frame."""
+        self.flush()
+        return locate_on_belt(self._frame(), self.calibration)
+
+    def board_visible(self):
+        try:
+            locate_board(self.capture())
+            return True
+        except BoardNotFound:
+            return False
+
+    def board_offset(self):
+        """Distance of the board from the image centre along the belt, as a fraction of the image.
+
+        None unless a whole board is in the next frame, clear of the image and roi edges.
+        """
+        frame = self._frame()
+        try:
+            board = locate_board(frame)
+        except BoardNotFound:
+            return None
+        height, width = frame.shape[:2]
+        x0, y0, x1, y1 = self.config["roi"] or (0, 0, width, height)
+        margin = self.EDGE_MARGIN * width
+        if not all(x0 + margin <= x <= x1 - margin and y0 + margin <= y <= y1 - margin for x, y in board.corners):
+            return None
+        axis = "xy".index(self.config["belt_axis"])
+        return board.center[axis] / (width, height)[axis] - 0.5
+
+    def close(self):
+        self.pipeline.stop()
+
+
+# --- SO-ARM101 (Feetech STS3215 bus servos) ----------------------------------------------
+
+class ServoBus:
+    """Frames: FF FF, id, length, instruction, parameters, inverted sum. Values are little endian."""
+    MODEL, HOMING, MODE, TORQUE, GOAL, TORQUE_LIMIT, LOCK, POSITION = 3, 31, 33, 40, 42, 48, 55, 56
+    FAULTS = {1: "전압", 2: "각도", 4: "과열", 8: "과전류", 32: "과부하"}
+
+    def __init__(self, serial):
+        self.serial, self.lock = serial, RLock()
+
+    @staticmethod
+    def frame(servo, instruction, params=b""):
+        body = bytes([servo, len(params) + 2, instruction]) + params
+        return b"\xff\xff" + body + bytes([~sum(body) & 0xFF])
+
+    def _reply(self, servo, count):
+        data = self.serial.read(6 + count)
+        if len(data) != 6 + count or data[:3] != bytes([0xFF, 0xFF, servo]) or ~sum(data[2:-1]) & 0xFF != data[-1]:
+            return None
+        if data[4]:
+            names = [name for bit, name in self.FAULTS.items() if data[4] & bit] or [f"코드 {data[4]}"]
+            raise DeviceFault(f"SO-ARM101 {servo}번 서보 이상: {', '.join(names)}")
+        return data[5:-1]
+
+    def _exchange(self, servo, instruction, params, count):
+        with self.lock:
+            try:
+                for _ in range(3):
+                    self.serial.reset_input_buffer()
+                    self.serial.write(self.frame(servo, instruction, params))
+                    reply = self._reply(servo, count)
+                    if reply is not None:
+                        return reply
+            except OSError as error:
+                raise DeviceFault(f"SO-ARM101 통신 오류: {error}") from error
+        raise DeviceFault(f"SO-ARM101 {servo}번 서보가 응답하지 않습니다. 전원과 케이블을 확인하세요.")
+
+    def read(self, servo, address, size=2):
+        return int.from_bytes(self._exchange(servo, 2, bytes([address, size]), size), "little")
+
+    def write(self, servo, address, value, size=1):
+        self._exchange(servo, 3, bytes([address]) + value.to_bytes(size, "little"), 0)
+
+    def position(self, servo):
+        raw = self.read(servo, self.POSITION)
+        return -(raw & 0x7FFF) if raw & 0x8000 else raw
+
+    def goals(self, targets):
+        """Broadcast goal positions so all joints start together. There is no reply."""
+        params = bytes([self.GOAL, 2])
+        for servo, value in targets.items():
+            params += bytes([servo]) + (abs(value) | (0x8000 if value < 0 else 0)).to_bytes(2, "little")
+        with self.lock:
+            try:
+                self.serial.write(self.frame(0xFE, 0x83, params))
+            except OSError as error:
+                raise DeviceFault(f"SO-ARM101 통신 오류: {error}") from error
+
+
+class SoArm(Device):
+    """Replays taught poses, streaming small goal steps.
+
+    When the stream stops for any reason the servos hold the last small step, so a crash or an
+    emergency stop never leaves a far-away goal running.
+    """
+    name = "SO-ARM101"
+    JOINTS = {"shoulder_pan": 1, "shoulder_lift": 2, "elbow_flex": 3, "wrist_flex": 4, "wrist_roll": 5}
+    GRIPPER = 6
+    POSES = {"home": "대기 자세", "above_pick": "보드 바로 위", "pick": "보드를 잡는 위치",
+             "above_drop": "TurtleBot3 적재함 위", "drop": "적재함에 내려놓는 위치"}
+    PERIOD, MODEL_STS3215 = 0.02, 777
+
+    def __init__(self, bus, config, wait, taught):
+        super().__init__(wait)
+        self.bus, self.config, self.taught = bus, config, taught
+        self.halted = False
+        self.goal = {}
+
+    def verify(self):
+        """Taught ticks are only valid on the same servos with the same homing offsets."""
+        for servo in (*self.JOINTS.values(), self.GRIPPER):
+            if self.bus.read(servo, self.bus.MODEL) != self.MODEL_STS3215:
+                raise DeviceFault(f"SO-ARM101 {servo}번이 STS3215 서보가 아닙니다.")
+            if self.bus.read(servo, self.bus.MODE, 1) != 0:
+                raise DeviceFault(f"SO-ARM101 {servo}번 서보가 위치 제어 모드가 아닙니다.")
+            if self.taught and self.bus.read(servo, self.bus.HOMING) != self.taught["homing"][str(servo)]:
+                raise DeviceFault("티칭 이후 SO-ARM101 원점이 바뀌었습니다. teach를 다시 실행하세요.")
+
+    def hold(self):
+        """Enable torque without a jump: the goal becomes the present position first."""
+        with self.bus.lock:
+            for servo in (*self.JOINTS.values(), self.GRIPPER):
+                self.goal[servo] = self.bus.position(servo)
+            self.bus.goals(self.goal)
+            for servo in self.goal:
+                self.bus.write(servo, self.bus.TORQUE, 1)
+                self.bus.write(servo, self.bus.LOCK, 1)
+            self.bus.write(self.GRIPPER, self.bus.TORQUE_LIMIT, 500, 2)      # half torque on the board
+
+    def relax(self):
+        for servo in (*self.JOINTS.values(), self.GRIPPER):
+            self.bus.write(servo, self.bus.TORQUE, 0)
+            self.bus.write(servo, self.bus.LOCK, 0)
+
+    def prepare(self):
+        if not self.taught:
+            raise DeviceFault("SO-ARM101 자세가 없습니다. pcb_line_devices.py teach를 먼저 실행하세요.")
+        self.verify()
+        self.hold()
+        self._grip(self.taught["gripper_open"])
+        self._pose("home")
+
+    def _send(self, targets):
+        with self.bus.lock:
+            if self.halted:
+                raise DeviceFault("정지 상태에서는 SO-ARM101을 움직일 수 없습니다.")
+            self.bus.goals(targets)
+            self.goal.update(targets)
+
+    def _stream(self, targets, stop_when_blocked):
+        start = {servo: self.goal[servo] for servo in targets}
+        distance = max(abs(targets[s] - start[s]) for s in targets)
+        steps = max(1, math.ceil(distance / self.config["speed_ticks_s"] / self.PERIOD))
+        for step in range(1, steps + 1):
+            blend = (1 - math.cos(math.pi * step / steps)) / 2
+            self._send({s: round(start[s] + (targets[s] - start[s]) * blend) for s in targets})
+            self.wait(self.PERIOD)
+            if step % 5 == 0:
+                lag = max(abs(self.bus.position(s) - self.goal[s]) for s in targets)
+                if lag > self.config["max_lag_ticks"]:
+                    if stop_when_blocked:
+                        return
+                    raise DeviceFault("SO-ARM101이 경로를 따라가지 못했습니다. 충돌 여부를 확인하세요.")
+
+    def _pose(self, name):
+        targets = {servo: self.taught["poses"][name][joint] for joint, servo in self.JOINTS.items()}
+        self._stream(targets, stop_when_blocked=False)
+        limit = time.monotonic() + 1.5
+        while max(abs(self.bus.position(s) - v) for s, v in targets.items()) > self.config["arrive_ticks"]:
+            if time.monotonic() > limit:
+                raise DeviceFault(f"SO-ARM101이 '{self.POSES[name]}'에 도착하지 못했습니다.")
+            self.wait(0.05)
+
+    def _grip(self, target):
+        self._stream({self.GRIPPER: target}, stop_when_blocked=True)
+        self.wait(0.3)
+
+    def transfer(self):
+        """Pick at the stopper and place on the TurtleBot3. False if the gripper closed on nothing."""
+        self.state = "파지"
+        self._grip(self.taught["gripper_open"])
+        self._pose("above_pick")
+        self._pose("pick")
+        closed = self.taught["gripper_closed"]
+        self._grip(closed)
+        actual = self.bus.position(self.GRIPPER)
+        held = abs(actual - closed) >= self.config["grip_margin_ticks"]
+        if held:
+            # Squeeze only slightly past the board instead of pushing on towards fully closed.
+            squeeze = min(self.config["grip_squeeze_ticks"], abs(closed - actual))
+            self._send({self.GRIPPER: actual + int(math.copysign(squeeze, closed - actual))})
+        else:
+            self._grip(self.taught["gripper_open"])
+        self._pose("above_pick")
+        if not held:
+            self.state = "파지 실패"
+            return False
+        self.state = "적재"
+        self._pose("above_drop")
+        self._pose("drop")
+        self._grip(self.taught["gripper_open"])
+        self._pose("above_drop")
+        self._pose("home")
+        self.state = "대기"
+        return True
+
+    def halt(self, reason):
+        """Freeze where the arm is. Torque stays on, otherwise the arm would drop."""
+        with self.bus.lock:
+            self.halted = True
+            self.goal = {s: self.bus.position(s) for s in (*self.JOINTS.values(), self.GRIPPER)}
+            self.bus.goals(self.goal)
+        self.state = reason
+
+    def ready(self):
+        self.halted = False
+        super().ready()
+
+    def close(self):
+        self.bus.serial.close()
+
+
+# --- TurtleBot3 (ROS 2 Humble) -----------------------------------------------------------
+
+class RosLink:
+    """Thin rclpy wrapper: load counter, Nav2 goals and a velocity stop."""
+
+    def __init__(self):
+        try:
+            import rclpy
+            from rclpy.action import ActionClient
+            from rclpy.executors import SingleThreadedExecutor
+            from nav2_msgs.action import NavigateToPose
+            from std_msgs.msg import Int32
+        except ImportError as error:
+            raise DeviceFault("ROS 2를 불러올 수 없습니다. 'source /opt/ros/humble/setup.bash' 후 "
+                              f"서버를 다시 실행하세요: {error}") from error
+        self.Goal, self.Count = NavigateToPose.Goal, Int32
+        self.context = rclpy.Context()
+        rclpy.init(context=self.context)
+        self.node = rclpy.create_node("pcb_line", context=self.context)
+        self.counter = self.node.create_publisher(Int32, "/pcb_line/load_count", 10)
+        self.navigator = ActionClient(self.node, NavigateToPose, "navigate_to_pose")
+        self.velocity = None
+        self.executor = SingleThreadedExecutor(context=self.context)
+        self.executor.add_node(self.node)
+        Thread(target=self.executor.spin, daemon=True, name="ros").start()
+
+    def robot_online(self):
+        return self.node.count_subscribers("/cmd_vel") > 0
+
+    def publish_load(self, count):
+        self.counter.publish(self.Count(data=count))
+
+    def navigate(self, pose):
+        """Send a map-frame goal (x, y, yaw) and return the future of its goal handle."""
+        if not self.navigator.wait_for_server(timeout_sec=5.0):
+            raise DeviceFault("Nav2가 실행 중이 아닙니다. TurtleBot3 navigation2를 먼저 실행하세요.")
+        goal = self.Goal()
+        goal.pose.header.frame_id = "map"
+        goal.pose.header.stamp = self.node.get_clock().now().to_msg()
+        goal.pose.pose.position.x, goal.pose.pose.position.y = float(pose[0]), float(pose[1])
+        goal.pose.pose.orientation.z = math.sin(pose[2] / 2)
+        goal.pose.pose.orientation.w = math.cos(pose[2] / 2)
+        return self.navigator.send_goal_async(goal)
+
+    def stop_wheels(self):
+        """Publish zero velocity with whichever message type the robot subscribes to."""
+        if self.velocity is None:
+            from geometry_msgs.msg import Twist, TwistStamped
+            types = dict(self.node.get_topic_names_and_types()).get("/cmd_vel", [])
+            kind = TwistStamped if "geometry_msgs/msg/TwistStamped" in types else Twist
+            self.velocity = self.node.create_publisher(kind, "/cmd_vel", 10), kind
+        publisher, kind = self.velocity
+        publisher.publish(kind())
+
+    def close(self):
+        self.executor.shutdown()
+        self.node.destroy_node()
+        self.context.try_shutdown()
+
+
+class TurtleBot(Device):
+    name = "TurtleBot3"
+    SUCCEEDED = 4                                  # action_msgs/msg/GoalStatus
+
+    def __init__(self, ros, config, wait):
+        super().__init__(wait)
+        self.ros, self.config = ros, config
+        self.loaded, self.trips = 0, 0
+        self.goal = None                           # future of the current goal handle
+        self.halted = False
+        self._show()
+
+    def _show(self):
+        self.state = f"적재 {self.loaded}/{self.config['capacity']}"
+
+    def prepare(self):
+        limit = time.monotonic() + 5
+        while not self.ros.robot_online():
+            if time.monotonic() > limit:
+                raise DeviceFault("TurtleBot3를 찾을 수 없습니다. bringup 실행과 ROS_DOMAIN_ID를 확인하세요.")
+            self.wait(0.2)
+        # Creates the publisher now: a new one needs a moment before the robot hears it.
+        self.ros.stop_wheels()
+
+    def confirm_load(self):
+        self.loaded += 1
+        self.ros.publish_load(self.loaded)
+        self._show()
+
+    def deliver_if_full(self):
+        if self.loaded < self.config["capacity"]:
+            return
+        if not self.config["deliver"]:
+            raise DeviceFault(f"TurtleBot3 적재함이 찼습니다({self.loaded}장). 비운 뒤 복구하고 다시 시작하세요.")
+        self.state = "하역 위치로 이동"
+        self._drive(self.config["unload_pose"])
+        self.state = "하역 대기"
+        self.wait(self.config["unload_wait_s"])
+        self.state = "적재 위치로 복귀"
+        self._drive(self.config["load_pose"])
+        self.loaded, self.trips = 0, self.trips + 1
+        self.ros.publish_load(0)
+        self._show()
+
+    def _await(self, future, limit):
+        while not future.done():
+            if time.monotonic() > limit:
+                raise DeviceFault("TurtleBot3가 제시간에 도착하지 못했습니다.")
+            self.wait(0.1)
+        return future.result()
+
+    def _drive(self, pose):
+        limit = time.monotonic() + self.config["drive_timeout_s"]
+        self.goal = self.ros.navigate(pose)
+        # If the line stops before Nav2 answers, the goal must be cancelled once it is accepted.
+        self.goal.add_done_callback(lambda f: self.halted and f.result().cancel_goal_async())
+        handle = self._await(self.goal, limit)
+        if not handle.accepted:
+            raise DeviceFault("Nav2가 이동 목표를 거부했습니다. 지도와 초기 위치를 확인하세요.")
+        result = self._await(handle.get_result_async(), limit)
+        self.goal = None
+        if result.status != self.SUCCEEDED:
+            raise DeviceFault(f"TurtleBot3 이동 실패 (상태 {result.status}).")
+
+    def halt(self, reason):
+        self.halted = True
+        goal = self.goal
+        if goal and goal.done():
+            goal.result().cancel_goal_async()
+        self.state = reason
+
+        def brake():
+            # Nav2 may send a few more commands while it cancels.
+            for _ in range(20):
+                self.ros.stop_wheels()
+                time.sleep(0.05)
+        self.ros.stop_wheels()
+        if self.config["deliver"]:
+            Thread(target=brake, daemon=True).start()
+
+    def ready(self):
+        # A full tray only leaves this state after the operator emptied it.
+        if self.loaded >= self.config["capacity"]:
+            self.loaded = 0
+        self.halted = False
+        self._show()
+
+    def close(self):
+        self.ros.close()
+
+
+# --- Cell --------------------------------------------------------------------------------
+
+def taught_path(root):
+    return state_dir(root) / "so101_poses.json"
+
+
+def load_taught(root):
+    path = taught_path(root)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+class HardwareCell:
+    """The same interface as SimulatedCell, backed by the real devices."""
+    simulated = False
+
+    def __init__(self, root, count, wait, stopping=lambda: False, config=None):
+        self.config = config or load_config(root)
+        self.remaining, self.devices = count, []
+        path = state_dir(root) / "calibration.json"
+        if not path.is_file():
+            raise DeviceFault("카메라-Dobot 캘리브레이션이 없습니다. pcb_line.py calibrate를 먼저 실행하세요.")
+        self.calibration = Calibration.load(path)
+        try:
+            link = DobotLink(open_serial(self.config["dobot"]["port"], 115200))
+            self.dobot = self._add(DobotArm(link, self.config["dobot"], wait, lambda: self.camera.board_visible()))
+            self.camera = self._add(RealSense(self.config["camera"], wait))
+            self.camera.calibration = self.calibration
+            self.conveyor = self._add(Conveyor(BeltHub(self.config["conveyor"]), self.camera,
+                                               self.config["conveyor"], wait, stopping))
+            self.arm = self._add(
+                SoArm(ServoBus(open_serial(self.config["arm"]["port"], 1_000_000)), self.config["arm"], wait,
+                      load_taught(root)) if self.config["arm"]["enabled"] else Disabled(wait, SoArm.name))
+            self.agv = self._add(TurtleBot(RosLink(), self.config["agv"], wait)
+                                 if self.config["agv"]["enabled"] and self.config["arm"]["enabled"]
+                                 else Disabled(wait, TurtleBot.name))
+        except Exception:
+            self.close()
+            raise
+
+    def _add(self, device):
+        self.devices.append(device)
+        return device
+
+    def prepare(self):
+        """First motion of a run, one robot at a time."""
+        for device in self.devices:
+            if hasattr(device, "prepare"):
+                device.prepare()
+
+    def next_board(self):
+        if not self.remaining:
+            return None
+        self.remaining -= 1
+        return {"truth": None, "source": "D435i"}
+
+    def take_fault(self, kind):
+        return False
+
+    def close(self):
+        for device in self.devices:
+            try:
+                device.close()
+            except Exception as error:
+                print(f"{device.name} 연결 해제 실패: {error}")
+
+
+# --- command line ------------------------------------------------------------------------
+
+def _confirm(action):
+    print(f"\n{action}\n작업 반경에 사람과 물건이 없고, 물리 비상정지(또는 전원 스위치)에 손이 닿는지 확인하세요.")
+    if input("계속하려면 yes 입력: ").strip() != "yes":
+        raise SystemExit("취소했습니다.")
+
+
+def _guarded(devices, action):
+    """Run a motion; Ctrl+C or any error stops the devices before the program ends."""
+    try:
+        action()
+    except BaseException as error:
+        for device in devices:
+            try:
+                device.halt("정지")
+            except Exception as failure:
+                print(f"!! {device.name} 정지 실패, 전원을 끄세요: {failure}")
+        if isinstance(error, (KeyboardInterrupt, DeviceFault)):
+            raise SystemExit(f"정지: {error or 'Ctrl+C'}")
+        raise
+
+
+def cmd_check(args):
+    config, failed = load_config(motion=False), False
+
+    def dobot():
+        link = DobotLink(open_serial(config["dobot"]["port"], 115200))
+        from pcb_line_sim import dobot_fk
+        pose = link.pose()
+        error = math.dist(dobot_fk(*pose[4:7]), pose[:3])
+        text = (f"x={pose[0]:.1f} y={pose[1]:.1f} z={pose[2]:.1f} mm, 알람 {link.alarms() or '없음'}, "
+                f"기구학 모델과 차이 {error:.1f} mm")
+        link.serial.close()
+        return text
+
+    def belt():
+        hub = BeltHub(config["conveyor"])
+        try:
+            hub.connect(time.sleep)
+            hub.stop()
+            hub.gaps.clear()
+            time.sleep(5)
+            gaps = [*hub.gaps, time.monotonic() - hub.reported]
+            if len(gaps) < 2:
+                raise DeviceFault(hub._silence())
+            return (f"라즈베리파이 연결됨 (정지), 보고 간격 평균 {5000 / (len(gaps) - 1):.0f} ms, "
+                    f"최대 {1000 * max(gaps):.0f} ms")
+        finally:
+            hub.close()
+
+    def camera():
+        device = RealSense(config["camera"], time.sleep)
+        try:
+            frame = device.capture()
+        finally:
+            device.close()
+        try:
+            board = locate_board(frame)
+            return (f"{frame.shape[1]}x{frame.shape[0]}, PCB 중심 {tuple(round(v) for v in board.center)} px, "
+                    f"긴 변 {max(board.size):.0f} px (960 이상 권장)")
+        except BoardNotFound:
+            return f"{frame.shape[1]}x{frame.shape[0]}, PCB 없음"
+
+    def arm():
+        device = SoArm(ServoBus(open_serial(config["arm"]["port"], 1_000_000)), config["arm"], time.sleep, load_taught(ROOT))
+        try:
+            device.verify()
+            return f"서보 위치 {[device.bus.position(s) for s in range(1, 7)]}, 티칭 {'있음' if device.taught else '없음'}"
+        finally:
+            device.close()
+
+    def agv():
+        ros = RosLink()
+        try:
+            time.sleep(2)
+            return "연결됨" if ros.robot_online() else "ROS 2 실행됨, TurtleBot3 bringup을 찾지 못함"
+        finally:
+            ros.close()
+
+    checks = [("Dobot", dobot, True), ("컨베이어", belt, True), ("D435i", camera, True),
+              ("SO-ARM101", arm, config["arm"]["enabled"]), ("TurtleBot3", agv, config["agv"]["enabled"])]
+    for name, action, enabled in checks:
+        try:
+            print(f"[{'확인' if enabled else '제외'}] {name}: {action() if enabled else '사용 안 함'}")
+        except Exception as error:
+            failed = True
+            print(f"[실패] {name}: {error}")
+    try:
+        load_config()
+    except DeviceFault as error:
+        print(f"[설정] {error}")
+    raise SystemExit(failed)
+
+
+def cmd_snapshot(args):
+    from PIL import Image
+    device = RealSense(load_config(motion=False)["camera"], time.sleep)
+    try:
+        path = state_dir(ROOT) / "snapshot.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(device.capture()).save(path)
+    finally:
+        device.close()
+    print(f"저장: {path}")
+
+
+def cmd_pose(args):
+    link = DobotLink(open_serial(load_config(motion=False)["dobot"]["port"], 115200))
+    x, y, z = link.pose()[:3]
+    link.serial.close()
+    print(f"{x:.2f},{y:.2f}   (z={z:.2f} mm)")
+
+
+def cmd_home(args):
+    _confirm("Dobot이 원점 복귀를 하며 크게 회전합니다.")
+    link = DobotLink(open_serial(load_config(motion=False)["dobot"]["port"], 115200))
+    arm = DobotArm(link, {}, time.sleep, None)
+
+    def run():
+        link.clear_alarms()
+        link.start_queue()
+        index = link.queue(31, bytes(4))
+        limit = time.monotonic() + 60
+        while link.queue_index() < index:
+            if time.monotonic() > limit:
+                raise DeviceFault("원점 복귀가 60초 안에 끝나지 않았습니다.")
+            time.sleep(0.2)
+    _guarded([arm], run)
+    link.serial.close()
+    print("원점 복귀 완료")
+
+
+def cmd_teach(args):
+    config = load_config(motion=False)["arm"]
+    device = SoArm(ServoBus(open_serial(config["port"], 1_000_000)), config, time.sleep, None)
+    device.verify()
+    _confirm("토크를 끕니다. 팔이 떨어지므로 손으로 받치세요.")
+    device.relax()
+    read = lambda: {joint: device.bus.position(servo) for joint, servo in device.JOINTS.items()}
+    taught = {"homing": {str(s): device.bus.read(s, device.bus.HOMING) for s in range(1, 7)}, "poses": {}}
+    for name, label in device.POSES.items():
+        input(f"팔을 '{label}' 자세로 옮기고 Enter: ")
+        taught["poses"][name] = read()
+    input("그리퍼를 보드가 들어갈 만큼 벌리고 Enter: ")
+    taught["gripper_open"] = device.bus.position(device.GRIPPER)
+    input("그리퍼를 아무것도 잡지 않은 채 완전히 닫고 Enter: ")
+    taught["gripper_closed"] = device.bus.position(device.GRIPPER)
+    if abs(taught["gripper_open"] - taught["gripper_closed"]) < 3 * config["grip_margin_ticks"]:
+        raise SystemExit("그리퍼를 벌린 위치와 닫은 위치가 너무 가깝습니다. 다시 실행하세요.")
+    path = taught_path(ROOT)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(taught, indent=2), encoding="utf-8")
+    device.close()
+    print(f"저장: {path}\n먼저 낮은 speed_ticks_s로 'arm' 명령을 실행해 경로를 확인하세요.")
+
+
+def cmd_motion(args):
+    """Repeat one station alone and report the success rate (WBS 4.4 and 5.3)."""
+    config = load_config()
+    labels = {"belt": "컨베이어가 움직입니다. 보드를 투입구에 놓으세요.",
+              "pick": "Dobot이 카메라 아래 보드를 집어 불량함으로 옮깁니다.",
+              "arm": "SO-ARM101이 끝단의 보드를 적재함으로 옮깁니다."}
+    _confirm(labels[args.command])
+    devices = []
+    if args.command == "arm":
+        arm = SoArm(ServoBus(open_serial(config["arm"]["port"], 1_000_000)), config["arm"], time.sleep, load_taught(ROOT))
+        devices, action, first = [arm], arm.transfer, arm.prepare
+    else:
+        camera = RealSense(config["camera"], time.sleep)
+        if args.command == "belt":
+            belt = Conveyor(BeltHub(config["conveyor"]), camera, config["conveyor"], time.sleep)
+            devices, first = [belt], belt.prepare
+
+            def action():
+                belt.feed()
+                belt.release()
+                return True
+        else:
+            camera.calibration = Calibration.load(state_dir(ROOT) / "calibration.json")
+            link = DobotLink(open_serial(config["dobot"]["port"], 115200))
+            dobot = DobotArm(link, config["dobot"], time.sleep, camera.board_visible)
+            devices, first = [dobot], dobot.prepare
+
+            def action():
+                found = camera.locate()
+                return dobot.sort(found["x_mm"], found["y_mm"], found["angle_deg"])
+    results = []
+
+    def run():
+        first()
+        for number in range(1, args.repeat + 1):
+            if number > 1:
+                input("보드를 다시 놓고 Enter: ")
+            results.append(action())
+            print(f"{number}/{args.repeat}: {'성공' if results[-1] else '실패'}")
+    _guarded(devices, run)
+    print(f"성공 {sum(results)}/{len(results)}회")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, action in (("check", cmd_check), ("snapshot", cmd_snapshot), ("pose", cmd_pose),
+                         ("home", cmd_home), ("teach", cmd_teach)):
+        commands.add_parser(name).set_defaults(run=action)
+    for name in ("belt", "pick", "arm"):
+        item = commands.add_parser(name)
+        item.add_argument("--repeat", type=int, default=1)
+        item.set_defaults(run=cmd_motion)
+    args = parser.parse_args()
+    try:
+        args.run(args)
+    except InferenceError as error:
+        raise SystemExit(f"오류: {error}")
+
+
+if __name__ == "__main__":
+    main()
