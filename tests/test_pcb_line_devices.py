@@ -834,6 +834,34 @@ class DriverTests(TestCase):
         self.assertFalse(self.dobot.suction)
         self.assertIn("확인 사진:", output.getvalue())
 
+    def test_calibrate_pairs_clicks_with_touches_and_flags_a_mismatch(self):
+        truth = simulated_calibration(np.random.default_rng(1))
+        clicks = [(300, 200), (1600, 220), (1650, 900), (320, 880), (960, 540), (960, 220), (960, 880), (320, 540), (1620, 540)]
+        touches = [truth.to_mm(c) for c in clicks]
+        touches[2] = (touches[2][0] + 25, touches[2][1])            # touched a different marker
+        fake, answers = FakeDobot(self.line), iter([""] * 2 * len(clicks) + ["q"])
+        points, poses = iter(clicks), iter(touches)
+
+        def touched(prompt=""):
+            answer = next(answers)
+            if "닿게" in prompt:
+                fake.position = [*next(poses), -12.0]
+            return answer
+        camera = lambda config, wait: setattr(device := FakeCamera(config, self.sleep), "line", self.line) or device
+        output, load = io.StringIO(), hw.load_config
+        with TemporaryDirectory() as temp:
+            (Path(temp) / hw.CONFIG_NAME).write_text(json.dumps(CONFIG))
+            with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), patch.object(hw, "ROOT", Path(temp)), \
+                 patch.object(hw, "RealSense", camera), patch.object(hw, "open_serial", lambda port, rate: fake), \
+                 patch.object(hw, "click_point", lambda frame, title: next(points)), \
+                 patch("builtins.input", touched), redirect_stdout(output):
+                hw.cmd_calibrate(SimpleNamespace())
+            saved = hw.Calibration.load(Path(temp) / ".pcb_lab/line/calibration.json")
+        self.assertEqual(len(saved.pairs), 9)
+        flagged = [line for line in output.getvalue().splitlines() if "의심" in line]
+        self.assertEqual(len(flagged), 1)
+        self.assertIn(" 3. 화면 (1650, 900)", flagged[0])
+
     def test_the_picture_shows_where_the_dobot_would_go_and_the_markers(self):
         frame = FakeCamera(CONFIG["camera"], self.sleep).picture("OK", (230, 5, 4))
         truth = simulated_calibration(np.random.default_rng(1))

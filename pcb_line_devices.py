@@ -1825,6 +1825,21 @@ def cmd_calibrate(args):
     if len(pixels) < 4:
         raise SystemExit("4점 이상 필요합니다 (정확도 확인에는 5점 이상).")
     result = Calibration.fit(pixels, robot)
+    # Each marker judged by the others: fit without it and see where it lands. A clicked marker paired
+    # with a different one touched stands out here, while a fit that includes it spreads its error.
+    misses = []
+    for index, (p, r) in enumerate(zip(pixels, robot)):
+        others = [i for i in range(len(pixels)) if i != index]
+        try:
+            alone = Calibration.fit([pixels[i] for i in others], [robot[i] for i in others]) if len(others) >= 5 else result
+        except ValueError:
+            alone = result
+        misses.append(math.dist(alone.to_mm(p), r))
+    typical = sorted(misses)[len(misses) // 2]
+    print("\n점별 오차 (나머지 점으로 계산한 위치와 흡착컵이 닿은 위치의 거리):")
+    for number, (p, r, miss) in enumerate(zip(pixels, robot, misses), 1):
+        flag = "  ← 의심: 클릭한 마커와 닿은 마커가 다르거나 높이가 다를 수 있음" if miss > max(5.0, 3 * typical) else ""
+        print(f"  {number:2d}. 화면 ({p[0]:.0f}, {p[1]:.0f}) ↔ Dobot ({r[0]:.1f}, {r[1]:.1f}) · 오차 {miss:.1f} mm{flag}")
     path = state_dir(ROOT) / "calibration.json"
     result.save(path)
     print(f"저장: {path}\n마커 {result.points}점 · 재투영 오차 RMSE {result.rmse_mm:.2f} mm (목표 ±3 mm)\n"
