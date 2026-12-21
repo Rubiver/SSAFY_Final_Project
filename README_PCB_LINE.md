@@ -248,6 +248,7 @@ ls -l /dev/serial/by-id/
 | `dobot.travel_z_mm` | `belt_z_mm` + 30 이상. 주변 구조물보다 높아야 함 |
 | `dobot.reject_bin_mm` | 불량함 위에서 놓을 위치. **카메라 화면 밖**이어야 함 |
 | `dobot.limits_mm` | 허용할 x, y, z 범위. 벗어난 목표는 움직이기 전에 거부 |
+| `dobot.lock_x_mm` (선택) | X로 움직이면 안 되는 배치에서, 원점 복귀 후 `pose`로 본 x. 넣으면 x는 그대로 두고 y·z만 직선(MOVL)으로 움직이며, 다른 x가 필요한 동작(불량함 이동 등)은 움직이기 전에 거부. 관절 이동(MOVJ)은 같은 x 사이에서도 x가 최대 약 8 mm 부풀기 때문 |
 | `conveyor.port`, `token` | 벨트 상태 포트와 토큰. 라즈베리파이 설정과 같아야 함 |
 | `conveyor.speed_mm_s` | 라즈베리파이에서 `run`으로 잰 속도 |
 | `conveyor.release_mm` | 카메라 정지 위치부터 끝단 스토퍼까지 거리. 정지 위치가 몇 mm씩 달라지므로 조금 길게 |
@@ -265,10 +266,11 @@ ls -l /dev/serial/by-id/
 |---|---|---|---|
 | 1 | `check` | 전 장비 연결. 라즈베리파이 왕복은 최대 550 ms 미만이어야 하고, 짧을수록 정지 위치가 정확함 | 없음 |
 | 2 | `home` | Dobot 원점 복귀 | **있음** |
-| 3 | `snapshot`, `pose` | 마커 5점 이상의 픽셀과 Dobot 좌표를 CSV로 작성 → `python pcb_line.py calibrate markers.csv` | 없음 |
+| 3 | `calibrate` | 화면에서 마커를 클릭하고 흡착컵 끝을 그 마커에 대어 5점 이상 기록 → 카메라-Dobot 변환 저장 (손으로 `snapshot`, `pose`, CSV를 만들어 `pcb_line.py calibrate`로 계산해도 됨) | 손으로 |
 | 3-1 | `watch` | 벨트를 움직이지 않고 카메라가 보는 보드, roi, 멈추는 범위, 방향(x/y)을 확인. 보드를 손으로 밀어 봄 | 없음 |
 | 4 | `belt --stop-only` | 벨트 방향, 보드가 화면 중앙에서 멈추는지. 벨트·카메라 설정만 있으면 되고, 멈춘 위치를 출력 | **있음** |
 | 4-1 | `belt` | 위에 더해 배출 거리(`release_mm`, `speed_mm_s` 필요) | **있음** |
+| 4-2 | `lift` | PCB 중심을 흡착해 50 mm 들어 올리고 3초 유지한 뒤 내려놓기 (`--height`, `--hold`, `--drop`). 불량함 좌표 없이 시험. 멈추면 `release`로 흡착 끄기 | **있음** |
 | 5 | `pick --repeat 20` | 흡착 성공률 | **있음** |
 | 6 | `teach` | 손으로 자세 5개와 그리퍼 위치 기록. **토크가 꺼져 팔이 떨어지므로 받치세요** | 손으로 |
 | 7 | `arm --repeat 20` | 파지 성공률 | **있음** |

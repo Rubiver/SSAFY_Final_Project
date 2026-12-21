@@ -5,6 +5,9 @@ Each class has the methods of its simulated counterpart in pcb_line_sim.py.
   python pcb_line_devices.py check        # connect and read every device, no motion
   python pcb_line_devices.py snapshot     # save one camera frame
   python pcb_line_devices.py watch        # live view of what the belt stop sees (no motion)
+  python pcb_line_devices.py calibrate    # click markers and touch them with the Dobot: camera-to-Dobot transform
+  python pcb_line_devices.py lift         # pick the PCB at its centre, raise 50 mm, hold 3 s, put back (moves)
+  python pcb_line_devices.py release      # stop the Dobot and turn the suction off
   python pcb_line_devices.py pose         # current Dobot coordinates (for calibration markers)
   python pcb_line_devices.py teach        # record the SO-ARM101 poses by hand
   python pcb_line_devices.py home         # Dobot homing          (moves the robot)
@@ -260,17 +263,28 @@ class DobotLink:
 
 
 class DobotArm(Device):
+    """Dobot Magician over its serial protocol.
+
+    dobot.lock_x_mm (optional) pins the tool to one X: every target must lie on it and every move
+    is a straight line (MOVL). A joint move (MOVJ) bulges X even between two points of the same X,
+    by up to about 8 mm along the belt.
+    """
     name = "Dobot Magician"
     JOINT_MOVE, LINEAR_MOVE = 1, 2
     ARRIVED_MM = 1.5
+    LOCK_SLACK_MM = 0.5                            # rounding allowed on a locked X
+    LOCK_REACH_MM = 5.0                            # how far off the locked X a board may lie and still be picked
 
     def __init__(self, link, config, wait, board_visible):
         super().__init__(wait)
         self.link, self.config, self.board_visible = link, config, board_visible
+        self.lock_x = config.get("lock_x_mm")
         self.halted = False
         self.last = None
 
     def _check(self, x, y, z):
+        if self.lock_x is not None and not abs(x - self.lock_x) <= self.LOCK_SLACK_MM:
+            raise DeviceFault(f"X가 {self.lock_x:.1f} mm로 고정되어 있어 x={x:.1f} 목표로 갈 수 없습니다.")
         for axis, value in zip("xyz", (x, y, z)):
             low, high = self.config["limits_mm"][axis]
             if not low <= value <= high:
@@ -283,6 +297,8 @@ class DobotArm(Device):
 
     def _move(self, x, y, z, mode):
         self._check(x, y, z)
+        if self.lock_x is not None:
+            mode = self.LINEAR_MOVE                # a straight line keeps X; a joint move would not
         with self.link.lock:
             if self.halted:
                 raise DeviceFault("정지 상태에서는 Dobot을 움직일 수 없습니다.")
@@ -308,14 +324,65 @@ class DobotArm(Device):
             self._move(x, y, travel, self.LINEAR_MOVE)
         self._move(bin_x, bin_y, travel, self.JOINT_MOVE)
 
-    def prepare(self):
+    def start(self):
+        """Ready the motion queue at the configured speed, without moving."""
         alarms = self.link.alarms()
         if alarms:
             raise DeviceFault(f"Dobot 알람이 남아 있습니다: {alarms}. 원인을 확인하고 복구한 뒤 시작하세요.")
+        if self.lock_x is not None:
+            x = self.link.pose()[0]
+            if not abs(x - self.lock_x) <= self.ARRIVED_MM:
+                # Reaching the locked X would itself be a move along X.
+                raise DeviceFault(f"Dobot이 x={x:.1f} mm에 있지만 X는 {self.lock_x:.1f} mm로 고정입니다. "
+                                  "원점 복귀 후 pose로 x를 확인해 dobot.lock_x_mm에 넣으세요.")
+            self.lock_x = x                        # the line the tool is on: not even a millimetre along X
         ratio = float(self.config["speed_percent"])
         self.link.call(83, self.link.WRITE, struct.pack("<2f", ratio, ratio))
         self.link.start_queue()
+
+    def prepare(self):
+        self.start()
         self._retreat()
+
+    def lift(self, x, y, height_mm=50.0, hold_s=3.0, put_back=True):
+        """Pick the board at x, y, raise it height_mm straight up, hold it hold_s, then put it back
+        where it was (or drop it there with put_back False). Every point is checked before moving.
+        """
+        belt, travel = self.config["belt_z_mm"], self.config["travel_z_mm"]
+        top = belt + height_mm
+        seen_x = x
+        if self.lock_x is not None:
+            # The cup stays on its line; a board slightly off it is still under the cup.
+            if not abs(x - self.lock_x) <= self.LOCK_REACH_MM:
+                raise DeviceFault(f"PCB 중심이 고정 X선({self.lock_x:.1f} mm)에서 {x - self.lock_x:+.1f} mm 떨어져 있습니다. "
+                                  f"±{self.LOCK_REACH_MM:.0f} mm 안에 오도록 보드를 벨트 가운데에 놓으세요.")
+            x = self.lock_x
+        for point in ((x, y, travel), (x, y, belt), (x, y, top)):
+            self._check(*point)
+        self.last = {"target_mm": [x, y], "seen_x_mm": seen_x, "error_mm": None}
+        here = self.link.pose()[:3]
+        if here[2] < travel - self.ARRIVED_MM:
+            self.state = "상승"
+            self._move(*here[:2], travel, self.LINEAR_MOVE)    # never sweep across the belt low
+        self.state = "보드 위로 이동"
+        self._move(x, y, travel, self.JOINT_MOVE)
+        self.state = "하강 · 흡착"
+        self._move(x, y, belt, self.LINEAR_MOVE)
+        self.last["error_mm"] = math.dist(self.link.pose()[:2], (x, y))
+        self.link.suction(True)
+        self.wait(self.config["suction_wait_s"])
+        self.state = f"{height_mm:.0f} mm 상승"
+        self._move(x, y, top, self.LINEAR_MOVE)
+        self.state = f"흡착 유지 {hold_s:g}초"
+        self.wait(hold_s)
+        if put_back:
+            self.state = "내려놓기"
+            self._move(x, y, belt, self.LINEAR_MOVE)
+        self.link.suction(False)
+        self.wait(self.config["suction_wait_s"])
+        if put_back:
+            self._move(x, y, max(travel, top), self.LINEAR_MOVE)
+        self.state = "대기"
 
     def sort(self, x, y, angle):
         """Pick the board at x, y. The cup has no vacuum sensor, so the camera confirms the pick."""
@@ -1500,10 +1567,25 @@ def cmd_snapshot(args):
 
 
 def cmd_pose(args):
-    link = DobotLink(open_serial(load_config(motion=False)["dobot"]["port"], 115200))
-    x, y, z = link.pose()[:3]
-    link.serial.close()
+    """Tool position, the four joint angles, and what they mean for a locked X. No motion."""
+    config = load_config(motion=False)["dobot"]
+    link = DobotLink(open_serial(config["port"], 115200))
+    try:
+        x, y, z, r, *joints = link.pose()
+    finally:
+        link.serial.close()
     print(f"{x:.2f},{y:.2f}   (z={z:.2f} mm)")
+    print(f"TCP  x {x:.2f}  y {y:.2f}  z {z:.2f} mm  r {r:.2f}°")
+    print("관절 J1(베이스 회전) {:.2f}°  J2(뒤팔) {:.2f}°  J3(앞팔) {:.2f}°  J4(손목) {:.2f}°".format(*joints))
+    from pcb_line_sim import dobot_fk
+    fx, fy, fz = dobot_fk(*joints[:3])
+    print(f"관절로 계산한 TCP  x {fx:.1f}  y {fy:.1f}  z {fz:.1f} mm (보고값과 몇 mm 차이는 정상: 공구 길이 가정)")
+    lock = config.get("lock_x_mm")
+    if lock is None:
+        print(f"X를 고정하려면 pcb_line_devices.json의 dobot에 \"lock_x_mm\": {x:.1f} 를 넣으세요.")
+    else:
+        print(f"고정 X {lock:.1f} mm와의 차이 {x - lock:+.2f} mm" + ("" if abs(x - lock) <= DobotArm.ARRIVED_MM else
+              " → 이 상태로는 움직이지 않습니다"))
 
 
 def cmd_home(args):
@@ -1523,6 +1605,119 @@ def cmd_home(args):
     _guarded([arm], run)
     link.serial.close()
     print("원점 복귀 완료")
+
+
+def cmd_lift(args):
+    """Find the PCB, pick it at its centre, raise it, hold it, then put it back."""
+    if not (0 < args.height <= 150 and 0 <= args.hold <= 60):
+        raise SystemExit("--height는 0~150 mm, --hold는 0~60초로 지정하세요.")
+    # The reject bin is not visited, so it may still be unmeasured.
+    config = load_config(only=("dobot", "camera"), optional={f"dobot.reject_bin_mm[{i}]" for i in range(3)})
+    path = state_dir(ROOT) / "calibration.json"
+    if not path.is_file():
+        raise SystemExit("카메라-Dobot 캘리브레이션이 없습니다. 먼저 python pcb_line_devices.py calibrate 를 실행하세요.")
+    camera = RealSense(config["camera"], time.sleep)
+    camera.calibration = Calibration.load(path)
+    try:
+        found = camera.locate()
+    finally:
+        camera.close()
+    belt, lock = config["dobot"]["belt_z_mm"], config["dobot"].get("lock_x_mm")
+    print(f"PCB 중심: 화면 ({found['center_px'][0]:.0f}, {found['center_px'][1]:.0f}) px → "
+          f"Dobot x {found['x_mm']:.1f}, y {found['y_mm']:.1f} mm, 흡착 높이 z {belt:.1f} mm")
+    if lock is not None:
+        print(f"X 고정: x는 {lock:.1f} mm 그대로, y와 z만 직선으로 움직입니다 (PCB 중심과 x 차이 {found['x_mm'] - lock:+.1f} mm)")
+    _confirm(f"Dobot이 이 좌표로 내려가 PCB를 흡착하고 {args.height:g} mm 올린 뒤 {args.hold:g}초 유지하고 " +
+             ("그 자리에서 놓습니다(떨어뜨림)." if args.drop else "다시 내려놓습니다."))
+    link = DobotLink(open_serial(config["dobot"]["port"], 115200))
+    arm = DobotArm(link, config["dobot"], time.sleep, lambda: False)
+
+    def run():
+        arm.start()
+        arm.lift(found["x_mm"], found["y_mm"], args.height, args.hold, put_back=not args.drop)
+    try:
+        _guarded([arm], run)
+    except SystemExit:
+        print("흡착이 켜진 채 멈췄을 수 있습니다. 보드를 받친 뒤 python pcb_line_devices.py release 로 흡착을 끄세요.")
+        raise
+    finally:
+        link.serial.close()
+    print(f"완료: 흡착 위치 오차 {arm.last['error_mm']:.1f} mm (Dobot이 보고한 위치와 목표의 거리)")
+
+
+def cmd_release(args):
+    """Stop the Dobot queue and turn the suction off, e.g. after a stop with a board still held."""
+    link = DobotLink(open_serial(load_config(motion=False)["dobot"]["port"], 115200))
+    try:
+        link.force_stop()
+        link.suction(False)
+    finally:
+        link.serial.close()
+    print("Dobot 정지, 흡착 꺼짐")
+
+
+def click_point(frame, title):
+    """Show a frame and return the pixel clicked (full resolution), or None if skipped with Esc."""
+    import cv2
+    scale, chosen = 0.5, []
+    image = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), None, fx=scale, fy=scale)
+
+    def mouse(event, x, y, *_):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            chosen[:] = [(x / scale, y / scale)]
+    cv2.namedWindow(title)
+    cv2.setMouseCallback(title, mouse)
+    while True:
+        shown = image.copy()
+        if chosen:
+            x, y = (round(v * scale) for v in chosen[0])
+            cv2.drawMarker(shown, (x, y), (0, 0, 255), cv2.MARKER_CROSS, 30, 2)
+        cv2.imshow(title, shown)
+        key = cv2.waitKey(20) & 0xFF
+        if key in (13, 32) and chosen:
+            break
+        if key == 27:
+            chosen.clear()
+            break
+    cv2.destroyWindow(title)
+    return chosen[0] if chosen else None
+
+
+def cmd_calibrate(args):
+    """Pair camera pixels with Dobot positions by hand and save the camera-to-Dobot transform."""
+    config = load_config(motion=False)
+    camera = RealSense({**config["camera"], "roi": []}, time.sleep)     # markers may lie outside the roi
+    link = DobotLink(open_serial(config["dobot"]["port"], 115200))
+    pixels, robot, heights = [], [], []
+    print("마커(작은 점 스티커 등)를 PCB 윗면과 같은 높이에, 보드가 멈추는 자리를 둘러싸게 5곳 이상 놓습니다.\n"
+          "한 점마다: ① 팔을 화면 밖으로 치우고 화면에서 마커 중심을 클릭 → Enter (건너뛰기 Esc)\n"
+          "           ② Dobot 팔의 잠금 해제 버튼을 누른 채 흡착컵 끝을 마커 중심에 닿게 하고 Enter")
+    try:
+        while True:
+            answer = input(f"\n[{len(pixels) + 1}번째 점] 팔을 치우고 Enter (다 했으면 q): ").strip().lower()
+            if answer == "q":
+                break
+            point = click_point(camera.capture(), "click the marker centre, then Enter (Esc: skip)")
+            if point is None:
+                continue
+            input("흡착컵 끝을 그 마커에 닿게 하고 Enter: ")
+            x, y, z = link.pose()[:3]
+            pixels.append(point)
+            robot.append((x, y))
+            heights.append(z)
+            print(f"  화면 ({point[0]:.0f}, {point[1]:.0f}) px ↔ Dobot ({x:.1f}, {y:.1f}) mm, z {z:.1f}")
+    finally:
+        camera.close()
+        link.serial.close()
+    if len(pixels) < 4:
+        raise SystemExit("4점 이상 필요합니다 (정확도 확인에는 5점 이상).")
+    result = Calibration.fit(pixels, robot)
+    path = state_dir(ROOT) / "calibration.json"
+    result.save(path)
+    print(f"저장: {path}\n마커 {result.points}점 · 재투영 오차 RMSE {result.rmse_mm:.2f} mm (목표 ±3 mm)\n"
+          f"닿았을 때 z 평균 {sum(heights) / len(heights):.1f} mm → dobot.belt_z_mm의 참고값")
+    if result.points == 4:
+        print("4점은 항상 오차 0으로 맞으므로, 정확도를 확인하려면 마커를 5점 이상 사용하세요.")
 
 
 def cmd_teach(args):
@@ -1607,6 +1802,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, action in (("check", cmd_check), ("watch", cmd_watch), ("pose", cmd_pose),
+                         ("calibrate", cmd_calibrate), ("release", cmd_release),
                          ("home", cmd_home), ("teach", cmd_teach)):
         commands.add_parser(name).set_defaults(run=action)
     shot = commands.add_parser("snapshot")
@@ -1616,6 +1812,11 @@ def main():
     shot.add_argument("--save", action="store_true", help="적용한 exposure/white_balance/roi를 pcb_line_devices.json에 저장")
     shot.add_argument("--out", help="저장할 이미지 경로 (기본: .pcb_lab/line/snapshot.png)")
     shot.set_defaults(run=cmd_snapshot)
+    item = commands.add_parser("lift", help="PCB 중심을 흡착해 들어 올렸다가 내려놓기")
+    item.add_argument("--height", type=float, default=50.0, help="들어 올릴 높이 mm (기본 50)")
+    item.add_argument("--hold", type=float, default=3.0, help="들고 있을 시간 초 (기본 3)")
+    item.add_argument("--drop", action="store_true", help="내려놓지 않고 들어 올린 자리에서 흡착을 끔")
+    item.set_defaults(run=cmd_lift)
     for name in ("belt", "pick", "arm"):
         item = commands.add_parser(name)
         item.add_argument("--repeat", type=int, default=1)

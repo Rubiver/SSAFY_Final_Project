@@ -691,6 +691,96 @@ class DriverTests(TestCase):
                 arm.sort(*target, 0)
         self.assertEqual(self.dobot.index, sent)
 
+    def test_dobot_lift_picks_raises_holds_and_puts_back(self):
+        self.line.on_belt = "NG"                                        # lies at x 230, y 5
+        held, moves = [], []
+        wait = lambda s: held.append((s, self.dobot.holding, list(self.dobot.position))) or self.sleep(s)
+        arm = hw.DobotArm(self.link, CONFIG["dobot"], wait, lambda: False)
+        original = arm._move
+        arm._move = lambda x, y, z, mode: moves.append((round(x), round(y), round(z), mode)) or original(x, y, z, mode)
+        arm.start()
+        arm.lift(230, 5, 50, 3)
+        joint, line = hw.DobotArm.JOINT_MOVE, hw.DobotArm.LINEAR_MOVE
+        self.assertEqual(moves, [(200, 0, 30, line),                    # up first: it started low
+                                 (230, 5, 30, joint), (230, 5, -20, line), (230, 5, 30, line),
+                                 (230, 5, -20, line), (230, 5, 30, line)])
+        self.assertIn((3, True, [230, 5, 30]), held)                    # held 3 s, 50 mm above the belt
+        self.assertFalse(self.dobot.suction)
+        self.assertLess(arm.last["error_mm"], 1)
+        # Dropping instead releases it up there.
+        self.line.on_belt, moves[:] = "NG", []
+        arm.lift(230, 5, 50, 0, put_back=False)
+        self.assertEqual(moves[-1], (230, 5, 30, line))
+        self.assertFalse(self.dobot.suction or self.dobot.holding)
+
+    def test_locked_x_never_moves_along_x(self):
+        self.dobot.position = [230.6, 0.0, 10.0]                        # where homing left it
+        self.line.on_belt = "NG"                                        # lies at x 230, y 5
+        config = {**CONFIG["dobot"], "lock_x_mm": 230.0}
+        arm = hw.DobotArm(self.link, config, self.sleep, lambda: False)
+        moves, original = [], arm._move
+        arm._move = lambda x, y, z, mode: moves.append((x, y, z, mode)) or original(x, y, z, mode)
+        sent = []
+        queue = self.link.queue
+        self.link.queue = lambda command, params: sent.append(struct.unpack("<B4f", params)) or queue(command, params)
+        arm.start()
+        arm.lift(233.0, 5, 50, 0)                                       # the camera saw it 3 mm further out
+        self.assertTrue(moves)
+        self.assertEqual({round(x, 3) for x, *_ in moves}, {230.6})     # the X it stood on, never another
+        self.assertEqual({mode for mode, *_ in sent}, {hw.DobotArm.LINEAR_MOVE})    # no joint moves at all
+        self.assertAlmostEqual(arm.last["seen_x_mm"], 233.0)
+        # A board too far off the line, a bin elsewhere, or a robot not on the line: no motion at all.
+        count = len(sent)
+        with self.assertRaisesRegex(hw.DeviceFault, "고정 X선"):
+            arm.lift(240.0, 5, 50, 0)
+        with self.assertRaisesRegex(hw.DeviceFault, "고정되어"):
+            arm.sort(230.6, 5, 0)                                       # the reject bin is at x 60
+        self.assertEqual(len(sent), count)
+        self.dobot.position = [215.0, 0.0, 10.0]
+        with self.assertRaisesRegex(hw.DeviceFault, "고정입니다"):
+            hw.DobotArm(self.link, config, self.sleep, lambda: False).start()
+
+    def test_pose_shows_the_tool_the_joints_and_the_lock(self):
+        load = hw.load_config
+        for lock, expected in ((None, '"lock_x_mm": 200.0'), (230.0, "-30.00 mm → 이 상태로는 움직이지 않습니다")):
+            output = io.StringIO()
+            with TemporaryDirectory() as temp:
+                dobot = {**CONFIG["dobot"], **({} if lock is None else {"lock_x_mm": lock})}
+                (Path(temp) / hw.CONFIG_NAME).write_text(json.dumps({**CONFIG, "dobot": dobot}))
+                with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), \
+                     patch.object(hw, "open_serial", lambda port, rate: FakeDobot(self.line)), redirect_stdout(output):
+                    hw.cmd_pose(SimpleNamespace())
+            self.assertIn("TCP  x 200.00  y 0.00  z 10.00 mm", output.getvalue())
+            self.assertIn("관절 J1(베이스 회전) 0.00°", output.getvalue())
+            self.assertIn(expected, output.getvalue())
+
+    def test_dobot_lift_checks_every_point_before_moving(self):
+        arm = hw.DobotArm(self.link, CONFIG["dobot"], self.sleep, lambda: False)
+        arm.start()
+        sent = self.dobot.index
+        for target, height in (((300, 0), 50), ((230, 5), 100)):       # x and top z outside the limits
+            with self.assertRaises(hw.DeviceFault):
+                arm.lift(*target, height, 0)
+        self.assertEqual(self.dobot.index, sent)
+
+    def test_lift_command_takes_the_pcb_centre_from_the_camera(self):
+        self.line.on_belt = "NG"
+        camera = lambda config, wait: setattr(device := FakeCamera(config, self.sleep), "line", self.line) or device
+        output = io.StringIO()
+        with TemporaryDirectory() as temp:
+            (Path(temp) / hw.CONFIG_NAME).write_text(json.dumps({**CONFIG, "dobot": {**CONFIG["dobot"], "reject_bin_mm": [None] * 3}}))
+            simulated_calibration(np.random.default_rng(1)).save(Path(temp) / ".pcb_lab/line/calibration.json")
+            load, seen = hw.load_config, []
+            wait = lambda s: seen.append((s, self.dobot.holding)) if s == 3 else None
+            with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), patch.object(hw, "ROOT", Path(temp)), \
+                 patch.object(hw, "RealSense", camera), patch.object(hw, "open_serial", lambda port, rate: self.dobot), \
+                 patch.object(hw.time, "sleep", wait), patch("builtins.input", return_value="yes"), redirect_stdout(output):
+                hw.cmd_lift(SimpleNamespace(height=50.0, hold=3.0, drop=False))
+        self.assertRegex(output.getvalue(), r"Dobot x 2[23]\d\.\d, y [-\d]\.\d mm")
+        self.assertIn((3, True), seen)                                  # the board was held for 3 s
+        self.assertIn("완료: 흡착 위치 오차", output.getvalue())
+        self.assertFalse(self.dobot.suction)
+
     def test_dobot_alarm_timeout_and_disconnect_become_faults(self):
         config = {**CONFIG["dobot"], "move_timeout_s": .05}
         arm = hw.DobotArm(self.link, config, self.sleep, lambda: False)
@@ -871,6 +961,8 @@ class ConfigTests(TestCase):
 
 
 class RealSenseOptionTests(TestCase):
+    sleep = staticmethod(lambda s: time.sleep(min(s, .001)))     # as in DriverTests
+
     @staticmethod
     def _fake_rs(fail_on_option=False):
         calls = {"options": [], "wait_for_frames": 0, "stopped": 0}
