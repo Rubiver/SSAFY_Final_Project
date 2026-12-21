@@ -1437,10 +1437,25 @@ def belt_colour(frame, roi):
     return [int(v) for v in colour], int(colour.max() - colour.min())
 
 
-def watch_picture(frame, board, whole, roi, axis, mask=None, colour=None):
+def robot_view(frame, calibration, lock_x=None):
+    """The board in Dobot coordinates for the picture, or None: (dict, text). No motion."""
+    if calibration is None:
+        return None, "no calibration: run calibrate to see Dobot coordinates"
+    try:
+        found = locate_on_belt(frame, calibration)
+    except Exception as error:                     # a wild calibration can fail inside the warp
+        return None, f"Dobot coordinates unavailable: {type(error).__name__}"
+    text = f"Dobot x {found['x_mm']:.1f}  y {found['y_mm']:.1f} mm"
+    if lock_x is not None:
+        text += f"  (locked x {lock_x:.1f}: {found['x_mm'] - lock_x:+.1f} mm, pick within +-{DobotArm.LOCK_REACH_MM:.0f})"
+    return found, text
+
+
+def watch_picture(frame, board, whole, roi, axis, mask=None, colour=None, robot=None, calibration=None):
     """What the belt stop sees: roi, the centre line with its stop band, the board and its offset.
 
     mask: board_mask output, drawn in red where pixels count as board. colour: text about the camera.
+    robot: robot_view output; calibration: draws the markers it was fitted on, with their Dobot X, Y.
     """
     import cv2
     import numpy as np
@@ -1468,6 +1483,19 @@ def watch_picture(frame, board, whole, roi, axis, mask=None, colour=None):
         lines.append(f"board {max(board.size):.0f} px" + ("" if whole else "  (cut off by the roi or image edge)"))
         lines.append("  ".join(f"{name} offset {value * 100:+.1f}%" for name, value in offsets.items()
                                if axis in (None, name)) + f"  (stop within +-{Conveyor.CENTER * 100:.0f}%)")
+    if calibration is not None:
+        for px, py, rx, ry in calibration.pairs or []:
+            cv2.circle(image, (round(px), round(py)), 14, (255, 0, 255), 3)
+            cv2.putText(image, f"({rx:.0f},{ry:.0f})", (round(px) + 18, round(py) - 10), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.9, (255, 0, 255), 2, cv2.LINE_AA)
+        lines.append(f"calibration: {calibration.points} markers (magenta), RMSE {calibration.rmse_mm:.1f} mm"
+                     if calibration.rmse_mm is not None else f"calibration: {calibration.points} markers")
+    if robot is not None:
+        found, text = robot
+        if found:
+            x, y = (round(v) for v in found["center_px"])
+            cv2.drawMarker(image, (x, y), (0, 0, 255), cv2.MARKER_CROSS, 40, 4)
+        lines.append(text)
     if colour:
         lines.append(colour)
     for row, text in enumerate(lines):
@@ -1492,6 +1520,9 @@ def cmd_watch(args):
     manual_exposure = exposure if isinstance(exposure, (int, float)) else 90
     manual_balance = balance if isinstance(balance, (int, float)) else 6100
     window, shown, printed, masked = "belt watch (q: quit)", True, 0.0, False
+    path = state_dir(ROOT) / "calibration.json"
+    calibration = Calibration.load(path) if path.is_file() else None
+    lock_x = config["dobot"].get("lock_x_mm")
     print("보드를 손으로 벨트 위에서 밀어 보세요. 노란 사각형=roi, 파란 띠=멈추는 범위(roi 가운데), "
           "초록=보드 전체가 보임, 주황=잘림.\n"
           "키: m=보드로 보는 픽셀(빨강) 보기, [와 ]=화이트밸런스 -/+200K, -와 = 는 노출 -/+15%, "
@@ -1500,6 +1531,7 @@ def cmd_watch(args):
         while True:
             frame = device._frame()
             board, whole = device.find_board(frame)
+            robot = robot_view(frame, calibration, lock_x) if board is not None else None
             colour, strength = belt_colour(frame, camera_config["roi"])
             wb_text = "auto" if balance == "auto" else f"{balance} K"
             camera = (f"exposure {exposure}  white balance {wb_text}" +
@@ -1517,12 +1549,12 @@ def cmd_watch(args):
                             f"x {offsets[0] * 100:+.1f}% / y {offsets[1] * 100:+.1f}%" + ("" if whole else " · 잘림(정지 판단 안 함)"))
                 belt = (f" | 벨트 색 {colour}, 색 강도 {strength}" +
                         (f" → 벨트 색 {device.belt} 근처는 보드에서 제외" if device.belt else "") if colour else "")
-                print(text + belt)
+                print(text + belt + (f" | {robot[1]}" if robot else ""))
             if not shown:
                 continue
             try:
                 picture = watch_picture(frame, board, whole, camera_config["roi"], axis,
-                                        board_mask(frame) if masked else None, camera)
+                                        board_mask(frame) if masked else None, camera, robot, calibration)
                 cv2.imshow(window, cv2.resize(picture, None, fx=0.5, fy=0.5))
                 key = cv2.waitKey(1) & 0xFF
             except cv2.error:
@@ -1686,8 +1718,21 @@ def cmd_lift(args):
         raise SystemExit("카메라-Dobot 캘리브레이션이 없습니다. 먼저 python pcb_line_devices.py calibrate 를 실행하세요.")
     camera = RealSense(config["camera"], time.sleep)
     camera.calibration = Calibration.load(path)
+    picture = state_dir(ROOT) / "lift_check.png"
     try:
-        found = camera.locate()
+        camera.flush()
+        frame = camera._frame()
+        board, whole = camera.find_board(frame)
+        try:
+            found = locate_on_belt(frame, camera.calibration)
+        finally:
+            # What the camera took for the board, before anything moves: open it if the numbers look wrong.
+            import cv2
+            view = robot_view(frame, camera.calibration, config["dobot"].get("lock_x_mm")) if board else None
+            cv2.imwrite(str(picture), watch_picture(frame, board, whole, config["camera"]["roi"],
+                                                    config["camera"].get("belt_axis"), robot=view,
+                                                    calibration=camera.calibration))
+            print(f"확인 사진: {picture}")
     finally:
         camera.close()
     belt, lock = config["dobot"]["belt_z_mm"], config["dobot"].get("lock_x_mm")

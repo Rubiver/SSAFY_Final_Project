@@ -141,10 +141,11 @@ def same_spot(a, b):
 class Calibration:
     """Plane homography from camera pixels to robot XY in millimetres."""
 
-    def __init__(self, matrix, rmse_mm=None, points=0, source="manual"):
+    def __init__(self, matrix, rmse_mm=None, points=0, source="manual", pairs=None):
         import numpy as np
         self.matrix = np.asarray(matrix, dtype=float).reshape(3, 3)
         self.rmse_mm, self.points, self.source = rmse_mm, points, source
+        self.pairs = pairs                         # [[pixel_x, pixel_y, robot_x, robot_y], ...] the fit used
 
     @classmethod
     def fit(cls, pixels, millimetres, source="manual"):
@@ -163,7 +164,7 @@ class Calibration:
         matrix, _ = cv2.findHomography(px, mm, 0)
         if matrix is None:
             raise ValueError("변환 행렬을 계산할 수 없습니다. 마커 위치를 확인하세요.")
-        result = cls(matrix, points=len(px), source=source)
+        result = cls(matrix, points=len(px), source=source, pairs=np.hstack([px, mm]).tolist())
         error = np.array([result.to_mm(p) for p in px]) - mm
         result.rmse_mm = float(np.sqrt((error ** 2).sum(axis=1).mean()))
         return result
@@ -172,8 +173,11 @@ class Calibration:
         return tuple(transform(self.matrix, point))
 
     def as_dict(self):
-        return {"matrix": self.matrix.tolist(), "rmse_mm": self.rmse_mm,
+        data = {"matrix": self.matrix.tolist(), "rmse_mm": self.rmse_mm,
                 "points": self.points, "source": self.source}
+        if self.pairs:
+            data["pairs"] = self.pairs
+        return data
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -182,7 +186,7 @@ class Calibration:
     @classmethod
     def load(cls, path):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls(data["matrix"], data["rmse_mm"], data["points"], data["source"])
+        return cls(data["matrix"], data["rmse_mm"], data["points"], data["source"], data.get("pairs"))
 
 
 class BeltView:

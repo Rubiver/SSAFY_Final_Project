@@ -832,6 +832,25 @@ class DriverTests(TestCase):
         self.assertIn((3, True), seen)                                  # the board was held for 3 s
         self.assertIn("완료: 흡착 위치 오차", output.getvalue())
         self.assertFalse(self.dobot.suction)
+        self.assertIn("확인 사진:", output.getvalue())
+
+    def test_the_picture_shows_where_the_dobot_would_go_and_the_markers(self):
+        frame = FakeCamera(CONFIG["camera"], self.sleep).picture("OK", (230, 5, 4))
+        truth = simulated_calibration(np.random.default_rng(1))
+        corners = [[200, 150], [1700, 150], [1700, 950], [200, 950], [960, 540]]
+        calibration = hw.Calibration.fit(corners, [truth.to_mm(c) for c in corners])
+        with TemporaryDirectory() as temp:
+            calibration.save(Path(temp) / "c.json")
+            loaded = hw.Calibration.load(Path(temp) / "c.json")
+        self.assertEqual(len(loaded.pairs), 5)                             # the markers are kept
+        found, text = hw.robot_view(frame, loaded, lock_x=209.6)
+        self.assertAlmostEqual(found["x_mm"], 230, delta=2)
+        self.assertRegex(text, r"Dobot x 2\d\d\.\d  y [-\d.]+ mm  \(locked x 209\.6: \+2\d\.\d mm")
+        board, whole = FakeCamera(CONFIG["camera"], self.sleep).find_board(frame)
+        plain = hw.watch_picture(frame, board, whole, [], "x")
+        drawn = hw.watch_picture(frame, board, whole, [], "x", robot=(found, text), calibration=loaded)
+        self.assertGreater(np.abs(drawn.astype(int) - plain).sum(), 0)
+        self.assertEqual(hw.robot_view(frame, None)[0], None)
 
     def test_dobot_alarm_timeout_and_disconnect_become_faults(self):
         config = {**CONFIG["dobot"], "move_timeout_s": .05}
