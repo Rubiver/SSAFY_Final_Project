@@ -40,6 +40,12 @@ class DeviceFault(InferenceError):
         super().__init__(message, 503)
 
 
+class BeltLapse(DeviceFault):
+    """The Pi stopped the belt itself because answers came too late (a Wi-Fi gap)."""
+    def __init__(self):
+        super().__init__("Wi-Fi 연결이 끊겨 벨트가 스스로 멈췄습니다.")
+
+
 # --- Configuration -----------------------------------------------------------------------
 
 def _missing(value, path=""):
@@ -444,7 +450,7 @@ class BeltHub:
                 self.wanted = False
                 return True
             elif not self.report["running"]:
-                raise DeviceFault("Wi-Fi 연결이 끊겨 벨트가 스스로 멈췄습니다.")
+                raise BeltLapse()
             return False
 
     def stop(self, halt=False):
@@ -485,6 +491,7 @@ class Conveyor(Device):
     """
     name = "컨베이어 (라즈베리파이)"
     CONFIRM = 2                                    # frames in a row, so one flicker cannot stop the belt
+    LAPSES = 3                                     # Wi-Fi gaps a feed may restart after
     CENTER = 0.03                                  # order the stop this near the centre; the belt runs on a little
     RESTING = 0.15                                 # a board already this near is photographed where it lies
 
@@ -507,7 +514,7 @@ class Conveyor(Device):
         if offset is None or abs(offset) > self.RESTING:
             limit = time.monotonic() + self.config["feed_timeout_s"]
             self.hub.run()
-            seen, lost, last = 0, 0, None
+            seen, lost, last, lapses = 0, 0, None, 0
             while seen < self.CONFIRM:
                 if self.stopping():
                     self.hub.stop()
@@ -531,7 +538,17 @@ class Conveyor(Device):
                     else:
                         seen = seen + 1 if abs(offset) <= self.CENTER else 0
                     last = offset
-                self.hub.renew()
+                try:
+                    self.hub.renew()
+                except BeltLapse:
+                    # The belt stopped by itself during a Wi-Fi gap, before the board reached the stop.
+                    # This loop and the camera are alive and have just looked again, so a new run is a
+                    # fresh decision; an emergency stop still refuses it.
+                    lapses += 1
+                    if lapses > self.LAPSES:
+                        raise
+                    print(f"Wi-Fi가 끊겨 벨트가 멈췄습니다. 카메라를 다시 확인하고 출발합니다 ({lapses}/{self.LAPSES})", flush=True)
+                    self.hub.run()
             self.hub.stop()
         self.state = "정지 · 카메라 확인"
         self.wait(0.4)
@@ -570,6 +587,12 @@ class Conveyor(Device):
 
 
 # --- RealSense D435i ---------------------------------------------------------------------
+
+def stop_point(roi, shape, axis):
+    """Pixel along axis (0 = x, 1 = y) where the belt stops a board: the middle of the roi."""
+    height, width = shape[:2]
+    x0, y0, x1, y1 = roi or (0, 0, width, height)
+    return ((x0 + x1) / 2, (y0 + y1) / 2)[axis]
 
 class RealSense(Device):
     name = "카메라 (D435i)"
@@ -641,16 +664,18 @@ class RealSense(Device):
             return False
 
     def board_offset(self):
-        """Distance of the board from the image centre along the belt, as a fraction of the image.
+        """Distance of the board from the stop point along the belt, as a fraction of the image.
 
-        None unless a whole board is in the next frame, clear of the image and roi edges.
+        The stop point is the middle of the roi (of the image without one): there a whole board
+        fits. None unless a whole board is in the next frame, clear of the image and roi edges.
         """
         frame = self._frame()
         board, whole = self.find_board(frame)
         if not whole:
             return None
         axis = "xy".index(self.config["belt_axis"])
-        return board.center[axis] / (frame.shape[1], frame.shape[0])[axis] - 0.5
+        size = (frame.shape[1], frame.shape[0])[axis]
+        return (board.center[axis] - stop_point(self.config["roi"], frame.shape, axis)) / size
 
     def find_board(self, frame):
         """(board or None, whether all of it lies clear of the image and roi edges)."""
@@ -1183,19 +1208,19 @@ def watch_picture(frame, board, whole, roi, axis):
     x0, y0, x1, y1 = roi or (0, 0, width, height)
     cv2.rectangle(image, (x0, y0), (x1, y1), (0, 215, 255), 3)
     lines = []
-    for name, size in (("x", width), ("y", height)):
+    for index, (name, size) in enumerate((("x", width), ("y", height))):
         if axis in (None, name):
-            band = round(Conveyor.CENTER * size)
+            band, middle = round(Conveyor.CENTER * size), round(stop_point(roi, image.shape, index))
             if name == "x":
-                cv2.rectangle(image, (size // 2 - band, y0), (size // 2 + band, y1), (255, 200, 0), 2)
+                cv2.rectangle(image, (middle - band, y0), (middle + band, y1), (255, 200, 0), 2)
             else:
-                cv2.rectangle(image, (x0, size // 2 - band), (x1, size // 2 + band), (255, 200, 0), 2)
+                cv2.rectangle(image, (x0, middle - band), (x1, middle + band), (255, 200, 0), 2)
     if board is None:
         lines.append("no board in roi")
     else:
         cv2.polylines(image, [np.int32(board.corners)], True, (0, 220, 0) if whole else (0, 140, 255), 4)
         center = board.center
-        offsets = {name: center[i] / (width, height)[i] - 0.5 for i, name in enumerate("xy")}
+        offsets = {name: (center[i] - stop_point(roi, image.shape, i)) / (width, height)[i] for i, name in enumerate("xy")}
         lines.append(f"board {max(board.size):.0f} px" + ("" if whole else "  (cut off by the roi or image edge)"))
         lines.append("  ".join(f"{name} offset {value * 100:+.1f}%" for name, value in offsets.items()
                                if axis in (None, name)) + f"  (stop within +-{Conveyor.CENTER * 100:.0f}%)")
@@ -1212,7 +1237,8 @@ def cmd_watch(args):
     axis = camera_config.get("belt_axis") if camera_config.get("belt_axis") in ("x", "y") else None
     device = RealSense(camera_config, time.sleep)
     window, shown, printed = "belt watch (q: quit)", True, 0.0
-    print("보드를 손으로 벨트 위에서 밀어 보세요. 노란 사각형=roi, 파란 띠=멈추는 범위, 초록=보드 전체가 보임, 주황=잘림. q로 종료")
+    print("보드를 손으로 벨트 위에서 밀어 보세요. 노란 사각형=roi, 파란 띠=멈추는 범위(roi 가운데), "
+          "초록=보드 전체가 보임, 주황=잘림. q로 종료")
     try:
         while True:
             frame = device._frame()
@@ -1223,7 +1249,8 @@ def cmd_watch(args):
                     print("보드 없음")
                 else:
                     center = [round(v) for v in board.center]
-                    offsets = [board.center[i] / frame.shape[1 - i] - 0.5 for i in (0, 1)]
+                    offsets = [(board.center[i] - stop_point(camera_config["roi"], frame.shape, i)) / frame.shape[1 - i]
+                               for i in (0, 1)]
                     print(f"보드 중심 {center} px, 긴 변 {max(board.size):.0f} px, "
                           f"x {offsets[0] * 100:+.1f}% / y {offsets[1] * 100:+.1f}%" + ("" if whole else " · 잘림(정지 판단 안 함)"))
             if shown:

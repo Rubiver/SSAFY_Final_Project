@@ -459,6 +459,47 @@ class DriverTests(TestCase):
         picture = hw.watch_picture(frame, None, False, [], "x")
         self.assertEqual(picture.shape, frame.shape)
 
+    def test_the_board_stops_in_the_middle_of_the_roi(self):
+        camera = FakeCamera({**CONFIG["camera"], "roi": [200, 0, 1400, 1080]}, self.sleep)     # board x 280..1190
+        frame = camera.picture("OK", (230, -25, 4))
+        camera._frame = lambda: frame
+        board, whole = camera.find_board(frame)
+        self.assertTrue(whole)
+        self.assertAlmostEqual(camera.board_offset(), (board.center[0] - 800) / 1920)
+        camera.config["roi"] = []
+        self.assertAlmostEqual(camera.board_offset(), board.center[0] / 1920 - .5)
+
+    def test_feed_starts_again_after_a_short_wifi_gap_but_not_forever(self):
+        self.line.boards, self.line.approach = ["OK"], 60                      # the gap comes before the board
+        belt = self.belt(lease=.3)
+        port = self.pi.config["port"]
+        output, result = io.StringIO(), []
+
+        def feed():
+            with redirect_stdout(output):
+                try:
+                    result.append(belt.feed())
+                except hw.DeviceFault as error:
+                    result.append(error)
+        thread = Thread(target=feed)
+        thread.start()
+        self.until(lambda: self.line.motor.running)                         # waiting for the board
+        self.pi.config["port"] = 1                                          # the Wi-Fi drops out
+        self.until(lambda: not self.line.motor.running)
+        time.sleep(.3)
+        self.pi.config["port"] = port                                       # and is back
+        thread.join(20)
+        self.assertEqual(result, [None])
+        self.assertIn("다시 확인하고 출발합니다 (1/3)", output.getvalue())
+        self.assertEqual(self.line.motor.log, ["on", "off", "on", "off"])
+        self.assertLess(abs(belt.camera.board_offset()), belt.CENTER + .02)
+        # A Wi-Fi that keeps dropping out still stops the line.
+        hub, lapse = belt.hub, iter(range(10))
+        hub.renew = lambda: (_ for _ in ()).throw(hw.BeltLapse()) if next(lapse) >= 0 else None
+        self.line.on_belt, self.line.boards = None, ["OK"]
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(hw.DeviceFault, "스스로 멈췄"):
+            belt.feed()
+
     def test_belt_timeout_operator_stop_and_slipping(self):
         belt = self.belt(feed_timeout_s=.05)
         with self.assertRaisesRegex(hw.DeviceFault, "중앙에 오지"):
