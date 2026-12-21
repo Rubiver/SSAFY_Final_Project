@@ -2,7 +2,7 @@
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -76,6 +76,41 @@ def raspberry_pi(test, line, port, lease=5, **changes):
     test.addCleanup(lambda: (stop.set(), thread.join(2)))
     return SimpleNamespace(config=config, unplug=stop.set)
 
+
+
+class SlowLink:
+    """A slow Wi-Fi between the Pi and the laptop: every datagram is delayed, by delay to delay + jitter."""
+    def __init__(self, test, hub_port, delay, jitter=0.0):
+        self.front, self.back = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+        for side in (self.front, self.back):
+            side.bind(("127.0.0.1", 0))
+            side.settimeout(.02)
+        self.port, self.pi, self.stop = self.front.getsockname()[1], None, Event()
+        rng = np.random.default_rng(0)
+
+        def carry(source, send):
+            while not self.stop.is_set():
+                try:
+                    data, peer = source.recvfrom(4096)
+                except OSError:
+                    continue
+                send(data, peer, delay + jitter * rng.random())
+
+        def deliver(side, data, peer):
+            try:
+                side.sendto(data, peer)
+            except OSError:
+                pass                                   # the test is over
+
+        def to_hub(data, peer, wait):
+            self.pi = peer
+            Timer(wait, deliver, (self.back, data, ("127.0.0.1", hub_port))).start()
+
+        def to_pi(data, peer, wait):
+            Timer(wait, deliver, (self.front, data, self.pi)).start()
+        for args in ((self.front, to_hub), (self.back, to_pi)):
+            Thread(target=carry, args=args, daemon=True).start()
+        test.addCleanup(lambda: (self.stop.set(), time.sleep(.05), self.front.close(), self.back.close()))
 
 def free_port():
     with socket.socket() as probe:
@@ -486,6 +521,51 @@ class DriverTests(TestCase):
         self.assertFalse(hub.report["running"])
         hub.exchange({**report(1, True), "boot": "restarted"})
         self.assertTrue(hub.report["running"])
+
+    def test_slow_wifi_keeps_the_belt_running_and_the_stop_is_pushed(self):
+        # Round trips of 0.3 to 0.44 s, as measured on the classroom Wi-Fi: the old request-and-wait
+        # link stopped the belt by itself within a second.
+        config = {**CONFIG["conveyor"], "port": 0}
+        hub = hw.BeltHub(config, "127.0.0.1")
+        self.addCleanup(hub.close)
+        link = SlowLink(self, hub.server.server_port, .15, .07)
+        raspberry_pi(self, self.line, link.port, lease=pi.LEASE_S)
+        hub.connect(time.sleep, 5)
+        hub.run()
+        began = time.monotonic()
+        while time.monotonic() - began < 2:
+            hub.renew()
+            time.sleep(.03)
+        self.assertEqual(self.line.motor.log, ["on"])                # never stopped on its own
+        self.assertTrue(all(.3 <= trip < .5 for trip in hub.trips), list(hub.trips))
+        asked = time.monotonic()
+        Thread(target=hub.stop, daemon=True).start()
+        # Pushed: one delay to the Pi, not a wait for the next report plus a round trip.
+        self.assertLess(self.until(lambda: not self.line.motor.running), .15 + .07 + .05)
+        self.until(lambda: hub.report["running"] is False and hub.reported > asked)
+
+    def test_unsigned_or_pushed_run_cannot_move_the_belt(self):
+        token = CONFIG["conveyor"]["token"].encode()
+        state = {"kind": "state", "id": "x", "run": True, "seconds": None}
+        self.assertIsNone(pi.unseal(token, pi.seal(b"another-token-0123456789", state)))
+        tampered = pi.seal(token, state).replace(b'"run":true', b'"run":false')
+        self.assertIsNone(pi.unseal(token, tampered))
+        self.assertEqual(pi.unseal(token, pi.seal(token, state)), state)
+        belt = pi.Belt(self.line.motor, .5)
+        self.assertFalse(belt.apply(state, None))                   # a push never starts a run
+        self.assertTrue(belt.apply(state, time.monotonic()))
+        self.assertFalse(belt.apply({**state, "id": "old", "run": False}, None))   # nor stops another
+        self.assertTrue(self.line.motor.running)
+        self.assertTrue(belt.apply({**state, "run": False}, None))
+        self.assertEqual(self.line.motor.log, ["on", "off"])
+        # The laptop ignores reports it cannot verify, and says why the Pi is not heard.
+        hub = hw.BeltHub({**CONFIG["conveyor"], "port": 0}, "127.0.0.1")
+        self.addCleanup(hub.close)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as fake:
+            report = {"kind": "report", "id": "x", "running": True, "finished": False, "boot": "b", "number": 1}
+            fake.sendto(pi.seal(b"another-token-0123456789", report), ("127.0.0.1", hub.server.server_port))
+            self.until(lambda: hub.rejected)
+        self.assertIsNone(hub.report)
 
     def test_wrong_token_is_refused_and_named(self):
         with self.assertRaisesRegex(hw.DeviceFault, "16자"):

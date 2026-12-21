@@ -14,11 +14,9 @@ Protocol sources: Dobot Communication Protocol V1.1.5 (2019-08-05); Feetech STS 
 packet format from LeRobot v0.4.0 and scservo_sdk. The conveyor motor runs on a Raspberry Pi (pcb_belt_rpi.py). None of this has run on real equipment yet.
 """
 from collections import deque
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import RLock, Thread
+from threading import Event, RLock, Thread
 import argparse
-import hmac
 import json
 import math
 import socket
@@ -26,6 +24,8 @@ import struct
 import time
 import uuid
 
+import pcb_belt_rpi as pi
+from pcb_belt_rpi import MAX_DATAGRAM, seal, unseal
 from pcb_inference import InferenceError
 from pcb_line_vision import BoardNotFound, Calibration, locate_board, locate_on_belt, state_dir
 
@@ -308,45 +308,63 @@ class DobotArm(Device):
 
 # --- Conveyor: motor on a Raspberry Pi, board detection by the camera ----------------------
 
-class BeltHandler(BaseHTTPRequestHandler):
-    """The only thing the local network can reach: the Pi reports, and gets the wanted state."""
-    timeout = 2
-    disable_nagle_algorithm = True                 # headers and body are two small writes
+class BeltServer:
+    """The only thing the local network can reach: signed UDP reports from the Pi, each answered
+    with the wanted state. Answers go back at once, so the Pi never waits for one to send the next.
+    """
 
-    def log_message(self, *args):
-        pass
-
-    def do_POST(self):
-        token = self.headers.get("X-Belt-Token", "").encode("latin-1", "replace")
-        status, reply = 200, None
+    def __init__(self, hub, host, port):
+        self.hub, self.closed, self.peer = hub, Event(), None
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length) if 0 < length <= 1000 else b""
-            if self.path != "/belt":
-                status, reply = 404, {"error": "없는 주소입니다."}
-            elif not hmac.compare_digest(token, self.server.hub.token):
-                self.server.hub.rejected = True
-                status, reply = 403, {"error": "토큰이 다릅니다."}
-            else:
-                reply = self.server.hub.exchange(json.loads(body))
-        except (ValueError, KeyError, TypeError):
-            status, reply = 400, {"error": "보고 내용을 읽을 수 없습니다."}
+            self.socket.bind((host, port))         # no SO_REUSEADDR: two lines must not share the belt
         except OSError:
+            self.socket.close()
+            raise
+        self.socket.settimeout(0.05)
+        self.server_port = self.socket.getsockname()[1]
+        self.thread = Thread(target=self._serve, daemon=True, name="belt-hub")
+        self.thread.start()
+
+    def _serve(self):
+        while not self.closed.is_set():
+            try:
+                datagram, peer = self.socket.recvfrom(MAX_DATAGRAM)
+                message = unseal(self.hub.token, datagram)
+            except (TimeoutError, ValueError):
+                continue
+            except OSError:
+                if self.closed.is_set():
+                    return
+                continue                           # Windows reports an unreachable Pi this way
+            if message is None:
+                self.hub.rejected = True
+                continue
+            if message.get("kind") != "report":
+                continue
+            try:
+                state = self.hub.exchange(message)
+            except (KeyError, TypeError, ValueError):
+                continue
+            self.peer = peer
+            self.send({**state, "kind": "state", "boot": message["boot"], "number": message["number"]}, peer)
+
+    def send(self, message, peer=None):
+        peer = peer or self.peer
+        if peer is None:
             return
-        data = json.dumps(reply, ensure_ascii=False).encode()
         try:
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            self.socket.sendto(seal(self.hub.token, message), peer)
         except OSError:
-            pass                                   # the Pi gave up on this answer and asks again
+            pass                                   # the Pi's next report gets the state anyway
 
+    def shutdown(self):
+        # A receive still in progress keeps the port bound: wait for it, so the line can restart at once.
+        self.closed.set()
+        self.thread.join(1)
 
-class BeltServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")    # see LocalDashboardServer
+    def server_close(self):
+        self.socket.close()
 
 
 class BeltHub:
@@ -368,13 +386,12 @@ class BeltHub:
         self.renewed = self.ordered = 0.0
         self.report, self.reported, self.rejected = None, -math.inf, False
         self.gaps = deque(maxlen=200)              # seconds between reports, for the check command
+        self.trips = deque(maxlen=200)             # round trips the Pi measured
         try:
-            self.server = BeltServer((host, config["port"]), BeltHandler)
+            self.server = BeltServer(self, host, config["port"])
         except OSError as error:
             raise DeviceFault(f"벨트 상태 포트 {config['port']}를 열 수 없습니다. 다른 라인이나 점검 명령이 실행 중인지 "
                               f"확인하세요: {error}") from error
-        self.server.hub = self
-        Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True, name="belt-hub").start()
 
     def close(self):
         with self.lock:
@@ -388,12 +405,15 @@ class BeltHub:
             self.wanted = False
 
     def exchange(self, report):
+        trip = report.get("trip_s")
         report = {key: report[key] for key in ("id", "running", "finished", "boot", "number")}
         with self.lock:
             now, last = time.monotonic(), self.report
             if not (last and last["boot"] == report["boot"] and report["number"] <= last["number"]):
                 self.gaps.append(now - self.reported)
                 self.report, self.reported = report, now
+                if isinstance(trip, (int, float)) and math.isfinite(trip):
+                    self.trips.append(trip)
             self._expire(now)
             return {"id": self.id, "run": self.wanted, "seconds": self.seconds}
 
@@ -431,6 +451,9 @@ class BeltHub:
         with self.lock:
             self.wanted, self.halted = False, self.halted or halt
             began = time.monotonic()
+            boot = self.report and self.report["boot"]
+        # Push the stop instead of waiting for the next report: one way across the Wi-Fi, not two.
+        self.server.send({"kind": "state", "id": self.id, "run": False, "seconds": None, "boot": boot, "number": None})
         while True:
             with self.lock:
                 if self.reported > began and self.report["id"] == self.id and not self.report["running"]:
@@ -1090,11 +1113,14 @@ def cmd_check(args):
             hub.stop()
             hub.gaps.clear()
             time.sleep(5)
-            gaps = [*hub.gaps, time.monotonic() - hub.reported]
+            gaps, trips = [*hub.gaps, time.monotonic() - hub.reported], list(hub.trips)
             if len(gaps) < 2:
                 raise DeviceFault(hub._silence())
+            verdict = ("" if trips and max(trips) < pi.LEASE_S - pi.POLL_S else
+                       f" · 왕복이 {1000 * (pi.LEASE_S - pi.POLL_S):.0f} ms를 넘으면 벨트가 스스로 멈춥니다")
+            trip = f"왕복 평균 {1000 * sum(trips) / len(trips):.0f} ms, 최대 {1000 * max(trips):.0f} ms" if trips else "왕복 측정 없음"
             return (f"라즈베리파이 연결됨 (정지), 보고 간격 평균 {5000 / (len(gaps) - 1):.0f} ms, "
-                    f"최대 {1000 * max(gaps):.0f} ms")
+                    f"최대 {1000 * max(gaps):.0f} ms, {trip}{verdict}")
         finally:
             hub.close()
 

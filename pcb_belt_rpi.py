@@ -6,18 +6,27 @@
 Needs only Python 3.9+ and gpiozero, both part of Raspberry Pi OS. Copy this file and
 pcb_belt_rpi.json to the Pi.
 
-Safety: the belt turns only while the laptop keeps answering "run". LEASE_S after the last such
-answer it stops here, whatever happened to the laptop or the Wi-Fi. Every run has an id and starts
-at most once, so a belt that stopped by itself stays stopped until the laptop orders a new run.
+Safety: the belt turns only while the laptop keeps answering "run". LEASE_S after the question
+that got the last such answer, it stops here, whatever happened to the laptop or the Wi-Fi. Every
+run has an id and starts at most once, so a belt that stopped by itself stays stopped until the
+laptop orders a new run.
+
+Transport: a signed UDP report every POLL_S, without waiting for the answers. Each answer names the
+report it answers, so a slow Wi-Fi only delays the answers: as long as the round trip stays below
+LEASE_S - POLL_S, "run" keeps arriving every POLL_S. The token itself is never sent.
 """
-from http.client import HTTPConnection, HTTPException
+from collections import deque
 from pathlib import Path
 from threading import Event, Lock, Thread
 import argparse
+import hashlib
+import hmac
 import json
 import math
 import os
+import select
 import signal
+import socket
 import sys
 import time
 import uuid
@@ -25,8 +34,25 @@ import uuid
 CONFIG = Path(__file__).resolve().parent / "pcb_belt_rpi.json"
 LEASE_S = 0.6
 POLL_S = 0.05
-TIMEOUT_S = 0.2            # a fresh request beats a long wait for a lost one
-IDLE_POLL_S = 0.5          # the laptop only listens while a run or a check is open
+IDLE_POLL_S = 0.5          # while the laptop does not answer
+MAX_DATAGRAM = 2048
+
+
+def seal(token, message):
+    """Signed datagram: HMAC-SHA256 of the JSON body, a newline, the body."""
+    body = json.dumps(message, separators=(",", ":")).encode()
+    return hmac.new(token, body, hashlib.sha256).hexdigest().encode() + b"\n" + body
+
+
+def unseal(token, datagram):
+    """The message, or None if it was not signed with this token. ValueError if unreadable."""
+    mac, _, body = datagram.partition(b"\n")
+    if not hmac.compare_digest(mac, hmac.new(token, body, hashlib.sha256).hexdigest().encode()):
+        return None
+    message = json.loads(body)
+    if not isinstance(message, dict):
+        raise ValueError("not an object")
+    return message
 
 
 class Motor:
@@ -87,11 +113,18 @@ class Belt:
     def apply(self, state, asked):
         """Follow one answer. asked is when the question was sent, so a slow answer adds no time.
 
-        True means something changed and the laptop should hear about it at once.
+        asked None means the laptop pushed the state without being asked: that may only stop the
+        run it names, never start or prolong one. True means the laptop should hear about it at once.
         """
         run_id, run, seconds = state["id"], state["run"] is True, state["seconds"]
         with self.lock:
-            now, deadline = time.monotonic(), asked + self.lease
+            now = time.monotonic()
+            if asked is None:
+                if run or run_id != self.id or not self.running:
+                    return False
+                self._off()
+                return True
+            deadline = asked + self.lease
             if not run:
                 changed = self.running or self.id != run_id
                 self._off()
@@ -101,7 +134,8 @@ class Belt:
             if now >= deadline:
                 return False
             if self.id == run_id:
-                self.deadline = deadline           # a stopped run is not started again
+                # Answers may arrive out of order; a stopped run is not started again.
+                self.deadline = max(self.deadline, deadline)
                 return False
             self._off()
             self.id, self.finished = run_id, False
@@ -116,39 +150,54 @@ class Belt:
             return {"id": self.id, "running": self.running, "finished": self.finished}
 
 
-def exchange(belt, config, boot, number):
-    """Report the real state and follow the answer. Errors mean no usable answer arrived."""
-    asked = time.monotonic()
-    connection = HTTPConnection(config["laptop"], config["port"], timeout=TIMEOUT_S)
-    try:
-        connection.request("POST", "/belt", json.dumps({**belt.status(), "boot": boot, "number": number}),
-                           {"Content-Type": "application/json", "X-Belt-Token": config["token"]})
-        response = connection.getresponse()
-        state = json.loads(response.read())
-    finally:
-        connection.close()
-    if response.status != 200:
-        raise ValueError(state.get("error"))
-    return belt.apply(state, asked)
-
-
 def follow(belt, config, stop=None):
+    """Report every POLL_S and follow every answer, without waiting for one before the next report."""
     stop, boot, number = stop or Event(), uuid.uuid4().hex, 0
-    connected, answered = None, -math.inf
-    while not stop.is_set():
-        number += 1
-        changed = False
-        try:
-            changed = exchange(belt, config, boot, number)
-            answered, problem = time.monotonic(), None
-        except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as error:
-            problem = error
-        online = time.monotonic() - answered < 5
-        if online != connected:
-            connected = online
-            print("노트북과 연결됐습니다." if online else f"노트북을 기다립니다: {problem}", flush=True)
-        if not changed:
-            stop.wait(POLL_S if online else IDLE_POLL_S)
+    token = config["token"].encode()
+    asked, trips = {}, deque(maxlen=40)            # report number -> when it was sent; round trips
+    connected, answered, due, began = None, -math.inf, 0.0, time.monotonic()
+    link = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        while not stop.is_set():
+            now = time.monotonic()
+            online = now - answered < 5
+            if online != connected and (online or now - began > 1):
+                connected = online
+                print("노트북과 연결됐습니다." if online else
+                      "노트북을 기다립니다. 노트북 IP, 포트, 토큰과 방화벽(UDP)을 확인하세요.", flush=True)
+            if now >= due:
+                number += 1
+                asked[number] = now
+                asked.pop(number - 100, None)      # an answer this late can no longer matter
+                report = {"kind": "report", **belt.status(), "boot": boot, "number": number,
+                          "trip_s": trips[-1] if trips else None}
+                try:
+                    link.sendto(seal(token, report), (config["laptop"], config["port"]))
+                except OSError:
+                    pass                           # no network yet: the next report tries again
+                due = now + (POLL_S if online else IDLE_POLL_S)
+            if not select.select([link], [], [], max(0.0, due - time.monotonic()))[0]:
+                continue
+            try:
+                message = unseal(token, link.recv(MAX_DATAGRAM))
+            except (OSError, ValueError):
+                continue
+            if not message or message.get("kind") != "state" or message.get("boot") != boot:
+                continue
+            sent = None if message.get("number") is None else asked.pop(message["number"], None)
+            if sent is None and message.get("number") is not None:
+                continue                           # a duplicate, or an answer to someone else
+            try:
+                changed = belt.apply(message, sent)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if sent is not None:
+                answered = time.monotonic()
+                trips.append(answered - sent)
+            if changed:
+                due = 0.0                          # tell the laptop at once
+    finally:
+        link.close()
 
 
 def load_config(path=CONFIG):
