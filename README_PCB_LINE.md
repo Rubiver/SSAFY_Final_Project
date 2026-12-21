@@ -203,6 +203,11 @@ source .venv_ubuntu/bin/activate
 
 핀은 BCM 번호입니다. 모터 전원은 GPIO가 아니라 드라이버에 따로 공급하고, 드라이버와 라즈베리파이의 GND를 연결하세요.
 
+예: 라즈베리파이 5에서 STEP 27, DIR 17, ENABLE 22(0이면 동작)인 스테퍼 드라이버는
+`"pwm_pin": 27, "pwm_hz": 2000, "duty_percent": 50, "on_pins": [], "low_pins": [22, 17]`입니다.
+벨트가 반대로 돌면 17을 `on_pins`로 옮기고, 속도는 `pwm_hz`로 조절합니다. 라즈베리파이 5에는 `python3-gpiozero`와 `python3-lgpio`가 필요하고,
+같은 핀을 쓰는 다른 프로그램은 먼저 끄세요.
+
 ```bash
 python3 pcb_belt_rpi.py run 3      # 3초간 벨트가 움직임. 이동 거리(mm) ÷ 3 = speed_mm_s
 python3 pcb_belt_rpi.py follow     # 노트북 상태를 받아 벨트를 제어
@@ -259,7 +264,8 @@ ls -l /dev/serial/by-id/
 | 1 | `check` | 전 장비 연결. 라즈베리파이 보고 간격은 평균 100 ms 이하, 최대 300 ms 이하가 목표 | 없음 |
 | 2 | `home` | Dobot 원점 복귀 | **있음** |
 | 3 | `snapshot`, `pose` | 마커 5점 이상의 픽셀과 Dobot 좌표를 CSV로 작성 → `python pcb_line.py calibrate markers.csv` | 없음 |
-| 4 | `belt` | 벨트 방향, 보드가 화면 중앙에서 멈추는지, 배출 거리 | **있음** |
+| 4 | `belt --stop-only` | 벨트 방향, 보드가 화면 중앙에서 멈추는지. 벨트·카메라 설정만 있으면 되고, 멈춘 위치를 출력 | **있음** |
+| 4-1 | `belt` | 위에 더해 배출 거리(`release_mm`, `speed_mm_s` 필요) | **있음** |
 | 5 | `pick --repeat 20` | 흡착 성공률 | **있음** |
 | 6 | `teach` | 손으로 자세 5개와 그리퍼 위치 기록. **토크가 꺼져 팔이 떨어지므로 받치세요** | 손으로 |
 | 7 | `arm --repeat 20` | 파지 성공률 | **있음** |

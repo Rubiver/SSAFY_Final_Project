@@ -1,4 +1,5 @@
 """Drivers against byte-level emulators written from the protocol documents. No hardware needed."""
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -6,6 +7,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 import copy
+import io
 import json
 import math
 import socket
@@ -345,6 +347,30 @@ class DriverTests(TestCase):
         belt.release()
         self.assertEqual((self.line.motor.log, self.line.on_belt), (["on", "off"] * 2, None))
 
+    def test_belt_command_stops_the_board_at_the_centre_without_the_robots(self):
+        port, load = free_port(), hw.load_config
+        example = json.loads((Path(hw.__file__).parent / "pcb_line_devices.example.json").read_text(encoding="utf-8"))
+        example["conveyor"].update(port=port, token=CONFIG["conveyor"]["token"])
+        example["camera"].update(belt_axis="x")
+        self.line.boards = ["OK"]
+        raspberry_pi(self, self.line, port)
+
+        def camera(config, wait):
+            device = FakeCamera(config, self.sleep)
+            device.line = self.line
+            return device
+        output = io.StringIO()
+        with TemporaryDirectory() as temp:
+            (Path(temp) / hw.CONFIG_NAME).write_text(json.dumps(example))
+            with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), \
+                 patch.object(hw, "RealSense", camera), patch("builtins.input", return_value="yes"), \
+                 redirect_stdout(output):
+                hw.cmd_motion(SimpleNamespace(command="belt", repeat=1, stop_only=True))
+        self.assertEqual(self.line.motor.log, ["on", "off"])
+        self.assertEqual(self.line.on_belt, "OK")                  # stopped under the camera, not discharged
+        self.assertRegex(output.getvalue(), r"정지 위치: 화면 중앙에서 [+-]\d+\.\d%")
+        self.assertIn("성공 1/1회", output.getvalue())
+
     def test_fast_board_is_caught_when_it_crosses_the_centre_between_two_frames(self):
         self.line.boards, self.line.start, self.line.step = ["OK"], -60, 35        # -25 mm, then +10 mm
         belt = self.belt()
@@ -620,6 +646,24 @@ class ConfigTests(TestCase):
             path.write_text(json.dumps(CONFIG))
             self.assertEqual(hw.load_config(temp), CONFIG)
 
+    def test_belt_alone_needs_only_the_conveyor_and_the_camera(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / hw.CONFIG_NAME
+            example = json.loads((Path(hw.__file__).parent / "pcb_line_devices.example.json").read_text(encoding="utf-8"))
+            example["conveyor"].update(token="test-token-0123456789")
+            example["camera"].update(belt_axis="x")
+            path.write_text(json.dumps(example))
+            belt_only = {"only": ("conveyor", "camera")}
+            with self.assertRaisesRegex(hw.DeviceFault, "conveyor.speed_mm_s, conveyor.release_mm"):
+                hw.load_config(temp, **belt_only)
+            stop_only = hw.load_config(temp, **belt_only, optional={"conveyor.release_mm", "conveyor.speed_mm_s"})
+            self.assertIsNone(stop_only["dobot"]["belt_z_mm"])       # the robots are not asked for
+            with self.assertRaisesRegex(hw.DeviceFault, "dobot.belt_z_mm"):
+                hw.load_config(temp)                                 # the whole line still is
+            example["camera"].update(belt_axis=None)
+            path.write_text(json.dumps(example))
+            with self.assertRaisesRegex(hw.DeviceFault, "camera.belt_axis"):
+                hw.load_config(temp, **belt_only, optional={"conveyor.release_mm", "conveyor.speed_mm_s"})
 
 class HardwareLineTests(TestCase):
     """The whole controller on emulated devices."""

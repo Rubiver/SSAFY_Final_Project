@@ -8,6 +8,7 @@ Each class has the methods of its simulated counterpart in pcb_line_sim.py.
   python pcb_line_devices.py teach        # record the SO-ARM101 poses by hand
   python pcb_line_devices.py home         # Dobot homing          (moves the robot)
   python pcb_line_devices.py belt|pick|arm --repeat N            (moves the robot)
+  python pcb_line_devices.py belt --stop-only     # belt and camera only: stop the board at the centre
 
 Protocol sources: Dobot Communication Protocol V1.1.5 (2019-08-05); Feetech STS register table and
 packet format from LeRobot v0.4.0 and scservo_sdk. The conveyor motor runs on a Raspberry Pi (pcb_belt_rpi.py). None of this has run on real equipment yet.
@@ -53,8 +54,12 @@ def _missing(value, path=""):
     return []
 
 
-def load_config(root=ROOT, motion=True):
-    """Read the device settings. Motion needs every measured value and an explicit check mark."""
+def load_config(root=ROOT, motion=True, only=None, optional=()):
+    """Read the device settings. Motion needs every measured value and an explicit check mark.
+
+    only: the sections one station needs, to try it before the others are measured; the robot
+    work area check is then asked only if "dobot" is among them. optional: keys it can do without.
+    """
     path = Path(root) / CONFIG_NAME
     if not path.is_file():
         raise DeviceFault(f"{CONFIG_NAME}이 없습니다. pcb_line_devices.example.json을 복사해 값을 채우세요.")
@@ -66,15 +71,17 @@ def load_config(root=ROOT, motion=True):
         raise DeviceFault(f"{CONFIG_NAME}을 읽을 수 없습니다: {error}") from error
     if not motion:
         return config
-    missing = _missing(config)
+    sections = only or ("dobot", "conveyor", "camera", "arm", "agv")
+    missing = [path for path in _missing({key: config[key] for key in sections}) if path not in optional]
     if missing:
         raise DeviceFault(f"{CONFIG_NAME}에서 아직 측정하지 않은 값: {', '.join(missing)}")
-    if config.get("workspace_checked") is not True:
-        raise DeviceFault(f"좌표와 작업 범위를 실측한 뒤 {CONFIG_NAME}의 workspace_checked를 true로 바꾸세요.")
-    dobot = config["dobot"]
-    if not dobot["belt_z_mm"] < dobot["travel_z_mm"]:
-        raise DeviceFault("dobot.travel_z_mm은 belt_z_mm보다 높아야 합니다.")
-    if config["camera"]["belt_axis"] not in ("x", "y"):
+    if "dobot" in sections:
+        if config.get("workspace_checked") is not True:
+            raise DeviceFault(f"좌표와 작업 범위를 실측한 뒤 {CONFIG_NAME}의 workspace_checked를 true로 바꾸세요.")
+        dobot = config["dobot"]
+        if not dobot["belt_z_mm"] < dobot["travel_z_mm"]:
+            raise DeviceFault("dobot.travel_z_mm은 belt_z_mm보다 높아야 합니다.")
+    if "camera" in sections and config["camera"]["belt_axis"] not in ("x", "y"):
         raise DeviceFault('camera.belt_axis는 화면에서 보드가 좌우로 움직이면 "x", 위아래로 움직이면 "y"입니다.')
     return config
 
@@ -1199,8 +1206,15 @@ def cmd_teach(args):
 
 def cmd_motion(args):
     """Repeat one station alone and report the success rate (WBS 4.4 and 5.3)."""
-    config = load_config()
-    labels = {"belt": "컨베이어가 움직입니다. 보드를 투입구에 놓으세요.",
+    stop_only = getattr(args, "stop_only", False)
+    if args.command == "belt":
+        # The belt is tried before the robots are measured; without discharge it needs no distances.
+        config = load_config(only=("conveyor", "camera"),
+                             optional={"conveyor.release_mm", "conveyor.speed_mm_s"} if stop_only else set())
+    else:
+        config = load_config()
+    labels = {"belt": "컨베이어가 움직입니다. 보드를 투입구에 놓으세요." +
+                      (" 화면 중앙에 오면 멈춥니다." if stop_only else ""),
               "pick": "Dobot이 카메라 아래 보드를 집어 불량함으로 옮깁니다.",
               "arm": "SO-ARM101이 끝단의 보드를 적재함으로 옮깁니다."}
     _confirm(labels[args.command])
@@ -1216,7 +1230,11 @@ def cmd_motion(args):
 
             def action():
                 belt.feed()
-                belt.release()
+                offset = camera.board_offset()
+                size = config["camera"]["width" if config["camera"]["belt_axis"] == "x" else "height"]
+                print(f"정지 위치: 화면 중앙에서 {offset * 100:+.1f}% ({offset * size:+.0f}px, 진행 방향이 +)")
+                if not stop_only:
+                    belt.release()
                 return True
         else:
             camera.calibration = Calibration.load(state_dir(ROOT) / "calibration.json")
@@ -1233,7 +1251,7 @@ def cmd_motion(args):
         first()
         for number in range(1, args.repeat + 1):
             if number > 1:
-                input("보드를 다시 놓고 Enter: ")
+                input("중앙의 보드를 치우고 투입구에 다시 놓은 뒤 Enter: " if stop_only else "보드를 다시 놓고 Enter: ")
             results.append(action())
             print(f"{number}/{args.repeat}: {'성공' if results[-1] else '실패'}")
     _guarded(devices, run)
@@ -1249,6 +1267,9 @@ def main():
     for name in ("belt", "pick", "arm"):
         item = commands.add_parser(name)
         item.add_argument("--repeat", type=int, default=1)
+        if name == "belt":
+            item.add_argument("--stop-only", action="store_true",
+                              help="화면 중앙에서 멈추기만 하고 배출하지 않음 (release_mm, speed_mm_s 없이 시험)")
         item.set_defaults(run=cmd_motion)
     args = parser.parse_args()
     try:
