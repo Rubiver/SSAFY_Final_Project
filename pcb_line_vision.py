@@ -19,7 +19,16 @@ RAW_CONF = 0.1             # boxes below this never count, not even as weak evid
 MAX_DRIFT = 0.015          # board movement between shots, as a fraction of its longer side
 MIN_BOARD_AREA = 0.02      # fraction of the frame
 CHROMA_THRESHOLD = 30      # solder mask is coloured; belt, shadows and glare are grey
+BELT_DISTANCE = 70         # RGB distance from the belt's colour below which a pixel is belt, however coloured
 CROP_MARGIN = 0.015
+_belt = None               # the camera's belt colour, set by the device that sees it
+
+
+def set_belt_colour(rgb):
+    """Pixels this close to rgb are belt, not board. A black belt can look blue to a camera (some
+    fabrics reflect infrared), and coloured enough to pass for a board. None: no belt colour."""
+    global _belt
+    _belt = None if rgb is None else tuple(float(v) for v in rgb)
 
 
 class BoardNotFound(InferenceError):
@@ -53,8 +62,11 @@ class Board:
         return image, np.linalg.inv(to_crop)
 
 
-def locate_board(frame):
-    """Find the largest coloured region of an RGB frame and fit a rotated rectangle."""
+def board_mask(frame):
+    """Pixels taken for the board (255) in a frame shrunk to at most 960 px, and that scale.
+
+    Coloured, and unlike the belt if its colour is known (set_belt_colour).
+    """
     import cv2
     import numpy as np
     height, width = frame.shape[:2]
@@ -63,8 +75,18 @@ def locate_board(frame):
     small = cv2.medianBlur(small, 5)
     red, green, blue = cv2.split(small)
     chroma = cv2.subtract(cv2.max(cv2.max(red, green), blue), cv2.min(cv2.min(red, green), blue))
-    mask = (chroma > CHROMA_THRESHOLD).astype(np.uint8) * 255
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    mask = chroma > CHROMA_THRESHOLD
+    if _belt is not None:
+        distance = np.linalg.norm(small.astype(np.float32) - np.array(_belt, np.float32), axis=2)
+        mask &= distance > BELT_DISTANCE
+    mask = mask.astype(np.uint8) * 255
+    return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)), scale
+
+
+def locate_board(frame):
+    """Find the largest coloured region of an RGB frame and fit a rotated rectangle."""
+    import cv2
+    mask, scale = board_mask(frame)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         raise BoardNotFound()

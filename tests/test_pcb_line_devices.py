@@ -440,24 +440,59 @@ class DriverTests(TestCase):
         def camera(config, wait):
             device = FakeCamera(config, self.sleep)
             device._frame = lambda: frame
+            device.set_colour = lambda exposure, balance: [round(exposure), round(balance)]
             return device
-        output = io.StringIO()
+        output, keys = io.StringIO(), iter("m]-sq")
         with TemporaryDirectory() as temp:
-            (Path(temp) / hw.CONFIG_NAME).write_text(json.dumps({**CONFIG, "camera": {**CONFIG["camera"], "belt_axis": None}}))
+            path = Path(temp) / hw.CONFIG_NAME
+            path.write_text(json.dumps({**CONFIG, "camera": {**CONFIG["camera"], "belt_axis": None}}))
             load = hw.load_config
-            with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), \
+            with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), patch.object(hw, "ROOT", Path(temp)), \
                  patch.object(hw, "RealSense", camera), patch.object(cv2, "imshow", lambda name, image: shown.append(image)), \
-                 patch.object(cv2, "waitKey", lambda delay: ord("q")), patch.object(cv2, "destroyAllWindows", lambda: None), \
+                 patch.object(cv2, "waitKey", lambda delay: ord(next(keys))), patch.object(cv2, "destroyAllWindows", lambda: None), \
                  redirect_stdout(output):
                 hw.cmd_watch(SimpleNamespace())
-        self.assertEqual(len(shown), 1)
+            saved = json.loads(path.read_text())["camera"]
+        self.assertEqual(len(shown), 5)
         self.assertEqual(shown[0].shape[:2], (540, 960))
+        # m shows the pixels taken for the board in red; the colour keys reach the settings file.
+        self.assertGreater(shown[1][..., 2].mean(), shown[0][..., 2].mean())
+        expected = [round(CONFIG["camera"]["exposure"] / 1.15), CONFIG["camera"]["white_balance"] + 200]
+        self.assertEqual([saved["exposure"], saved["white_balance"]], expected)
+        self.assertIn("벨트 색", output.getvalue())
         self.assertRegex(output.getvalue(), r"보드 중심 \[\d+, \d+\] px, 긴 변 \d+ px, x [+-]\d+\.\d% / y [+-]\d+\.\d%")
         self.assertEqual(self.line.motor.log, [])
         board, whole = FakeCamera(CONFIG["camera"], self.sleep).find_board(frame)
         self.assertTrue(whole)
         picture = hw.watch_picture(frame, None, False, [], "x")
         self.assertEqual(picture.shape, frame.shape)
+
+    def test_a_bluish_black_belt_is_not_taken_for_the_board(self):
+        # Colours measured on the real cell: the black belt looks blue to the D435i.
+        rng = np.random.default_rng(3)
+        frame = np.empty((1080, 1920, 3), np.float32)
+        frame[:] = (36, 52, 77)                                           # belt
+        frame[:90], frame[990:] = (242, 244, 247), (242, 244, 247)        # white rails
+        frame[150:930, 120:1010] = (65, 88, 119)                          # laminate film over the belt
+        frame[180:900, 150:980] = (215, 220, 229)                         # white paper margin
+        frame[210:820, 180:950] = (72, 130, 151)                          # green of the printed board
+        frame[300:700:40, 250:900] = (45, 95, 110)                        # dark traces
+        frame = np.clip(frame + rng.normal(0, 4, frame.shape), 0, 255).astype(np.uint8)
+        camera = FakeCamera({**CONFIG["camera"], "roi": [0, 90, 1920, 990]}, self.sleep)
+        camera._frame = lambda: frame
+        self.addCleanup(hw.set_belt_colour, None)
+        hw.set_belt_colour(None)
+        self.assertGreater(max(hw.locate_board(frame).size), 1700)        # the whole belt, as on the cell
+        self.assertIsNotNone(camera.measure_belt())
+        board = hw.locate_board(frame)
+        self.assertAlmostEqual(max(board.size), 770, delta=25)
+        self.assertAlmostEqual(min(board.size), 610, delta=25)
+        self.assertAlmostEqual(board.center[0], 565, delta=10)
+        # A belt that looks grey is left alone.
+        grey = np.full_like(frame, 60)
+        grey[300:700, 600:1200] = (40, 140, 60)
+        camera._frame = lambda: grey
+        self.assertIsNone(camera.measure_belt())
 
     def test_the_board_stops_in_the_middle_of_the_roi(self):
         camera = FakeCamera({**CONFIG["camera"], "roi": [200, 0, 1400, 1080]}, self.sleep)     # board x 280..1190

@@ -28,7 +28,8 @@ import uuid
 import pcb_belt_rpi as pi
 from pcb_belt_rpi import MAX_DATAGRAM, seal, unseal
 from pcb_inference import InferenceError
-from pcb_line_vision import BoardNotFound, Calibration, locate_board, locate_on_belt, state_dir
+from pcb_line_vision import (CHROMA_THRESHOLD, BoardNotFound, Calibration, board_mask, locate_board, locate_on_belt,
+                             set_belt_colour, state_dir)
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_NAME = "pcb_line_devices.json"
@@ -597,7 +598,7 @@ def stop_point(roi, shape, axis):
 class RealSense(Device):
     name = "카메라 (D435i)"
     EDGE_MARGIN = 0.01                             # fraction of the frame width
-    calibration = None
+    calibration = belt = None
 
     def __init__(self, config, wait):
         super().__init__(wait)
@@ -612,13 +613,36 @@ class RealSense(Device):
         stream.enable_stream(rs.stream.color, config["width"], config["height"], rs.format.rgb8, config["fps"])
         try:
             sensor = self.pipeline.start(stream).get_device().first_color_sensor()
+            self.sensor, self.rs = sensor, rs
             # Fixed exposure and white balance keep the verdict from drifting with the room light.
             sensor.set_option(rs.option.enable_auto_exposure, 0)
-            sensor.set_option(rs.option.exposure, config["exposure"])
             sensor.set_option(rs.option.enable_auto_white_balance, 0)
-            sensor.set_option(rs.option.white_balance, config["white_balance"])
+            self.set_colour(config["exposure"], config["white_balance"])
         except RuntimeError as error:
             raise DeviceFault(f"D435i를 시작할 수 없습니다. USB 3 포트와 해상도를 확인하세요: {error}") from error
+        self.belt = None
+        self.measure_belt()
+
+    def measure_belt(self):
+        """Learn the belt's colour from the dark pixels of the roi, so a bluish black belt is not a board.
+
+        A belt that looks grey changes nothing. Measure again after changing exposure or white balance.
+        """
+        self.flush()
+        colour, strength = belt_colour(self._frame(), self.config["roi"])
+        self.belt = colour if colour and strength > CHROMA_THRESHOLD / 2 else None
+        set_belt_colour(self.belt)
+        return self.belt
+
+    def set_colour(self, exposure, white_balance):
+        """Fix exposure and white balance (kelvin), clamped to what the sensor accepts. Returns both."""
+        values = []
+        for option, value in ((self.rs.option.exposure, exposure), (self.rs.option.white_balance, white_balance)):
+            limits = self.sensor.get_option_range(option)
+            value = min(max(round(value / limits.step) * limits.step, limits.min), limits.max)
+            self.sensor.set_option(option, value)
+            values.append(int(value))
+        return values
 
     def capture(self):
         """Return a fresh RGB frame; buffered frames may still show the moving board."""
@@ -689,6 +713,7 @@ class RealSense(Device):
         return board, all(x0 + margin <= x <= x1 - margin and y0 + margin <= y <= y1 - margin for x, y in board.corners)
 
     def close(self):
+        set_belt_colour(None)
         self.pipeline.stop()
 
 
@@ -1199,12 +1224,31 @@ def cmd_check(args):
     raise SystemExit(failed)
 
 
-def watch_picture(frame, board, whole, roi, axis):
-    """What the belt stop sees: roi, the centre line with its stop band, the board and its offset."""
+def belt_colour(frame, roi):
+    """Median colour of the dark pixels in the roi (the belt) and its colour strength."""
+    import numpy as np
+    height, width = frame.shape[:2]
+    x0, y0, x1, y1 = roi or (0, 0, width, height)
+    pixels = frame[y0:y1:4, x0:x1:4].reshape(-1, 3).astype(int)
+    dark = pixels[pixels.max(axis=1) < 110]
+    if not len(dark):
+        return None, None
+    colour = np.median(dark, axis=0).astype(int)
+    return [int(v) for v in colour], int(colour.max() - colour.min())
+
+
+def watch_picture(frame, board, whole, roi, axis, mask=None, colour=None):
+    """What the belt stop sees: roi, the centre line with its stop band, the board and its offset.
+
+    mask: board_mask output, drawn in red where pixels count as board. colour: text about the camera.
+    """
     import cv2
     import numpy as np
     image = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
     height, width = image.shape[:2]
+    if mask is not None:
+        counted = cv2.resize(mask[0], (width, height), interpolation=cv2.INTER_NEAREST) > 0
+        image[counted] = (0.5 * image[counted] + (0, 0, 127)).astype(np.uint8)
     x0, y0, x1, y1 = roi or (0, 0, width, height)
     cv2.rectangle(image, (x0, y0), (x1, y1), (0, 215, 255), 3)
     lines = []
@@ -1224,6 +1268,8 @@ def watch_picture(frame, board, whole, roi, axis):
         lines.append(f"board {max(board.size):.0f} px" + ("" if whole else "  (cut off by the roi or image edge)"))
         lines.append("  ".join(f"{name} offset {value * 100:+.1f}%" for name, value in offsets.items()
                                if axis in (None, name)) + f"  (stop within +-{Conveyor.CENTER * 100:.0f}%)")
+    if colour:
+        lines.append(colour)
     for row, text in enumerate(lines):
         cv2.putText(image, text, (20, 50 + 45 * row), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 6, cv2.LINE_AA)
         cv2.putText(image, text, (20, 50 + 45 * row), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 2, cv2.LINE_AA)
@@ -1231,37 +1277,67 @@ def watch_picture(frame, board, whole, roi, axis):
 
 
 def cmd_watch(args):
-    """Live camera with what the belt stop sees, without moving anything. Slide a board by hand."""
+    """Live camera with what the belt stop sees, without moving anything. Slide a board by hand.
+
+    Keys: q quit, m show the pixels taken for the board, [ ] white balance -/+ 200 K,
+    - = exposure -/+ 15 %, s save exposure and white balance to the settings file.
+    """
     import cv2
-    camera_config = load_config(motion=False)["camera"]
+    config = load_config(motion=False)
+    camera_config = config["camera"]
     axis = camera_config.get("belt_axis") if camera_config.get("belt_axis") in ("x", "y") else None
     device = RealSense(camera_config, time.sleep)
-    window, shown, printed = "belt watch (q: quit)", True, 0.0
+    exposure, balance = camera_config["exposure"], camera_config["white_balance"]
+    window, shown, printed, masked = "belt watch (q: quit)", True, 0.0, False
     print("보드를 손으로 벨트 위에서 밀어 보세요. 노란 사각형=roi, 파란 띠=멈추는 범위(roi 가운데), "
-          "초록=보드 전체가 보임, 주황=잘림. q로 종료")
+          "초록=보드 전체가 보임, 주황=잘림.\n"
+          "키: m=보드로 보는 픽셀(빨강) 보기, [와 ]=화이트밸런스 -/+200K, -와 = 는 노출 -/+15%, s=설정 저장, q=종료")
     try:
         while True:
             frame = device._frame()
             board, whole = device.find_board(frame)
+            colour, strength = belt_colour(frame, camera_config["roi"])
+            camera = (f"exposure {exposure}  white balance {balance} K" +
+                      (f"  belt RGB {colour} strength {strength}" if colour else "") +
+                      (f"  (pixels near belt {device.belt} ignored)" if device.belt else ""))
             if time.monotonic() - printed > 0.5:
                 printed = time.monotonic()
                 if board is None:
-                    print("보드 없음")
+                    text = "보드 없음"
                 else:
                     center = [round(v) for v in board.center]
                     offsets = [(board.center[i] - stop_point(camera_config["roi"], frame.shape, i)) / frame.shape[1 - i]
                                for i in (0, 1)]
-                    print(f"보드 중심 {center} px, 긴 변 {max(board.size):.0f} px, "
-                          f"x {offsets[0] * 100:+.1f}% / y {offsets[1] * 100:+.1f}%" + ("" if whole else " · 잘림(정지 판단 안 함)"))
-            if shown:
-                try:
-                    picture = watch_picture(frame, board, whole, camera_config["roi"], axis)
-                    cv2.imshow(window, cv2.resize(picture, None, fx=0.5, fy=0.5))
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
-                        break
-                except cv2.error:
-                    shown = False                  # no display (SSH): keep printing
-                    print("화면을 띄울 수 없어 숫자만 출력합니다. Ctrl+C로 종료")
+                    text = (f"보드 중심 {center} px, 긴 변 {max(board.size):.0f} px, "
+                            f"x {offsets[0] * 100:+.1f}% / y {offsets[1] * 100:+.1f}%" + ("" if whole else " · 잘림(정지 판단 안 함)"))
+                belt = (f" | 벨트 색 {colour}, 색 강도 {strength}" +
+                        (f" → 벨트 색 {device.belt} 근처는 보드에서 제외" if device.belt else "") if colour else "")
+                print(text + belt)
+            if not shown:
+                continue
+            try:
+                picture = watch_picture(frame, board, whole, camera_config["roi"], axis,
+                                        board_mask(frame) if masked else None, camera)
+                cv2.imshow(window, cv2.resize(picture, None, fx=0.5, fy=0.5))
+                key = cv2.waitKey(1) & 0xFF
+            except cv2.error:
+                shown = False                      # no display (SSH): keep printing
+                print("화면을 띄울 수 없어 숫자만 출력합니다. Ctrl+C로 종료")
+                continue
+            if key == ord("q"):
+                break
+            if key == ord("m"):
+                masked = not masked
+            elif key in (ord("["), ord("]"), ord("-"), ord("=")):
+                balance += {ord("["): -200, ord("]"): 200}.get(key, 0)
+                exposure *= {ord("-"): 1 / 1.15, ord("="): 1.15}.get(key, 1)
+                exposure, balance = device.set_colour(exposure, balance)
+                print(f"노출 {exposure}, 화이트밸런스 {balance} K, 벨트 색 다시 측정: {device.measure_belt()}")
+            elif key == ord("s"):
+                saved = json.loads((ROOT / CONFIG_NAME).read_text(encoding="utf-8"))
+                saved["camera"].update(exposure=exposure, white_balance=balance)
+                (ROOT / CONFIG_NAME).write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+                print(f"저장: camera.exposure={exposure}, camera.white_balance={balance}")
     except KeyboardInterrupt:
         pass
     finally:
