@@ -142,11 +142,42 @@ def load_config(root=ROOT, motion=True, only=None, optional=()):
     return config
 
 
+def port_users(port):
+    """Other processes that hold the port open, as "name(pid)". Linux only; elsewhere empty.
+
+    exclusive=True cannot stop a program that opened the port before us without a lock, such as
+    the Dobot's ROS 2 nodes: it would read our replies and mix its commands with ours.
+    """
+    import os
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return []
+    try:
+        device = os.path.realpath(port)
+    except OSError:
+        return []
+    users = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if any(os.path.realpath(fd) == device for fd in (entry / "fd").iterdir()):
+                name = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+                users.append(f"{name}({entry.name})")
+        except OSError:
+            continue                               # gone, or another user's process
+    return sorted(users)
+
+
 def open_serial(port, baudrate):
     try:
         import serial
     except ImportError as error:
         raise DeviceFault("pyserial이 없습니다. requirements-line-ubuntu.txt를 설치하세요.") from error
+    users = port_users(port)
+    if users:
+        raise DeviceFault(f"다른 프로그램이 {port}를 쓰고 있습니다: {', '.join(users)}. 그 프로그램을 끈 뒤 다시 실행하세요 "
+                          "(ROS 노드라면 실행한 launch 터미널에서 Ctrl+C). 함께 쓰면 응답을 빼앗기고 명령이 섞입니다.")
     try:
         # exclusive: a second process on the same port would interleave robot commands.
         return serial.Serial(port, baudrate, timeout=0.3, write_timeout=0.3, exclusive=True)

@@ -758,6 +758,23 @@ class DriverTests(TestCase):
             self.assertIn("관절 J1(베이스 회전) 0.00°", output.getvalue())
             self.assertIn(expected, output.getvalue())
 
+    def test_a_port_another_program_holds_is_refused_with_its_name(self):
+        import os
+        import sys
+        with TemporaryDirectory() as temp:
+            device = Path(temp) / "ttyACM0"
+            device.write_text("")
+            link = Path(temp) / "by-id"
+            link.symlink_to(device)
+            with open(device) as held:                                  # this process holds it, like a ROS node
+                self.assertEqual(hw.port_users(str(link)), [])          # our own process does not count
+                with patch.object(hw.os if hasattr(hw, "os") else os, "getpid", lambda: -1):
+                    users = hw.port_users(str(link))
+                self.assertTrue(users and users[0].endswith(f"({os.getpid()})"), users)
+                with patch.object(os, "getpid", lambda: -1), patch.dict(sys.modules, {"serial": SimpleNamespace()}):
+                    with self.assertRaisesRegex(hw.DeviceFault, "다른 프로그램이 .*쓰고 있습니다"):
+                        hw.open_serial(str(link), 115200)
+
     def test_a_lost_reply_is_asked_again_but_a_move_is_never_sent_twice(self):
         # Another program on the same port, or a busy USB link, swallows one reply now and then.
         swallowed = []
