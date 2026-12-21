@@ -3,7 +3,7 @@
   const $ = id => document.getElementById(id);
   let models = [], active = false, generation = 0, stream = null, controller = null, timer;
   let frames = 0, positives = 0, counts = {}, samples = [], timestamps = [], began = 0;
-  let filter = null, lastBoard = null;
+  let filter = null, lastBoard = null, hold = null;
   let jobRunning = false, automatic = true, previousModel = null, polling = false;
   const controls = ["live-model", "live-camera", "live-imgsz", "live-conf", "live-zoom", "camera-refresh"];
   const trend = new Chart($("live-trend"), {type:"line",data:{labels:[],datasets:[{label:"프레임별 탐지 박스",data:[],borderColor:"#16a398",backgroundColor:"#16a39822",fill:true,pointRadius:0,tension:.2}]},options:{responsive:true,maintainAspectRatio:false,animation:false,scales:{y:{beginAtZero:true,ticks:{precision:0}}}}});
@@ -83,14 +83,14 @@
     snapshot.getContext("2d").drawImage(video,0,0,snapshot.width,snapshot.height);
     controller=new AbortController();const currentController=controller;const timeout=setTimeout(()=>currentController.abort(),60000);
     try {
-      const response=await fetch("/api/frame",{method:"POST",headers:{"Content-Type":"application/json"},signal:currentController.signal,body:JSON.stringify({...settings,conf:Math.min(settings.conf,LIVE_RAW_CONF),request_id:crypto.randomUUID().replaceAll("-",""),filename:"camera-frame.jpg",image_base64:snapshot.toDataURL("image/jpeg",settings.zoom?.92:.85).split(",")[1]})});
+      const response=await fetch("/api/frame",{method:"POST",headers:{"Content-Type":"application/json"},signal:currentController.signal,body:JSON.stringify({...settings,zoom:settings.zoom&&(hold||true),conf:Math.min(settings.conf,LIVE_RAW_CONF),request_id:crypto.randomUUID().replaceAll("-",""),filename:"camera-frame.jpg",image_base64:snapshot.toDataURL("image/jpeg",settings.zoom?.92:.85).split(",")[1]})});
       const result=await response.json();if(!response.ok)throw new Error(result.error||`HTTP ${response.status}`);
       if(!active||generation!==token)return;
       if(settings.zoom){
         // Boxes are in board pixels, so a new board at the same spot must not inherit old evidence.
         const board=result.zoom&&{center:[0,1].map(i=>result.zoom.corners_px.reduce((s,p)=>s+p[i],0)/4),size:Math.max(...result.zoom.size)};
         if(!board||!lastBoard||Math.hypot(board.center[0]-lastBoard.center[0],board.center[1]-lastBoard.center[1])>board.size/2)filter=createLiveFilter({threshold:settings.conf});
-        lastBoard=board;
+        lastBoard=board;hold=result.zoom?.board||null;
         if(!board){
           paint(snapshot,[]);verdict("보드를 찾지 못했습니다 · 벨트 위 보드와 조명을 확인하세요");
           $("live-status").textContent=`보드 확대 · 보드 없음 · ${result.device}`;
@@ -108,7 +108,7 @@
       distribution.data.labels=Object.keys(counts);distribution.data.datasets[0].data=Object.values(counts);distribution.update("none");
       const latency=performance.now()-started;
       $("live-stats").textContent=`분석 프레임 ${frames} · 탐지 있는 프레임 ${positives} · 확정 박스 ${confirmed.length} · 처리 ${(frames*1000/(performance.now()-began)).toFixed(1)} FPS · 지연 ${latency.toFixed(0)}ms`;
-      $("live-status").textContent=`실시간 분석 중 · ${result.device} · 가중치 ${result.model.sha256.slice(0,8)}${settings.zoom?` · 보드 ${result.zoom.size.join("×")}px 원본 해상도`:""}`;
+      $("live-status").textContent=`실시간 분석 중 · ${result.device} · 가중치 ${result.model.sha256.slice(0,8)}${settings.zoom?` · 보드 ${result.zoom.size.join("×")}px 원본 해상도${result.zoom.held?" · 고정":""}`:""}`;
       timer=setTimeout(()=>frame(token,settings),Math.max(0,200-latency));
     }catch(error){if(active&&generation===token)stop(`추론 중지: ${error.message}`);}
     finally{clearTimeout(timeout);}
@@ -127,7 +127,7 @@
       stream=acquired;stream.getVideoTracks()[0].addEventListener("ended",()=>stop("카메라 연결이 해제되었습니다."),{once:true});
       $("live-video").srcObject=stream;await $("live-video").play();await cameras();
       if(!active||generation!==token)return;
-      filter=createLiveFilter({threshold:settings.conf});lastBoard=null;verdict("확인 중…");
+      filter=createLiveFilter({threshold:settings.conf});lastBoard=null;hold=null;verdict("확인 중…");
       frames=0;positives=0;counts={};samples=[];timestamps=[];began=performance.now();
       trend.data.labels=[];trend.data.datasets[0].data=[];trend.update("none");distribution.data.labels=[];distribution.data.datasets[0].data=[];distribution.update("none");
       $("live-stats").textContent="분석 프레임 0 · 현재 탐지 0";$("live-badge").textContent="● LIVE";

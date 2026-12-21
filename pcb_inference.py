@@ -22,6 +22,18 @@ MAX_REQUEST_BYTES = 17 * 1024 * 1024
 MAX_PIXELS = 30_000_000
 
 
+ZOOM_HOLD = 0.03          # live zoom keeps its cut while the board moves less than this share
+ZOOM_HOLD_DEG = 2.0       # of its longer side and turns less than this
+
+
+def steady(hold, board):
+    """True if a located board is still where the held cut was taken."""
+    side = max(hold["size"])
+    return (math.dist(hold["center"], board.center) <= ZOOM_HOLD * side
+            and abs(hold["angle"] - board.angle) <= ZOOM_HOLD_DEG
+            and all(abs(a - b) <= ZOOM_HOLD * side for a, b in zip(hold["size"], board.size)))
+
+
 class InferenceError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
@@ -109,7 +121,12 @@ class PredictionService:
         if not raw or len(raw) > MAX_IMAGE_BYTES:
             raise InferenceError("이미지는 파일당 12MB 이하여야 합니다.", 413)
         # Live frames only: judge the board cut from the full-resolution frame, as the line does.
-        zoom = payload.get("zoom") is True and not persist
+        # The page may send back the board of its last answer, to keep the same cut while it holds.
+        zoom = payload.get("zoom", False)
+        if zoom is not True and zoom is not False and not isinstance(zoom, dict):
+            raise InferenceError("zoom은 true, false 또는 직전 응답의 board여야 합니다.")
+        hold = self.zoom_hold(zoom) if isinstance(zoom, dict) else None
+        zoom = zoom is not False and not persist
         signature = sha256(raw + json.dumps([model_info["id"], conf, imgsz]).encode()).hexdigest()
         destination = self.root / "runs" / "pcb" / model_info["dataset"] / "uploads" / request_id
         if not self.lock.acquire(blocking=False):
@@ -121,7 +138,7 @@ class PredictionService:
                     raise InferenceError("같은 요청 ID에 다른 이미지 또는 설정이 사용되었습니다.", 409)
                 return record
             image = self.decode_image(raw)
-            board = self.board_crop(image) if zoom else None
+            board = self.board_crop(image, hold) if zoom else None
             result, device = self.run_model(board["image"] if board else image, model_info, conf, imgsz)
             boxes = []
             for box in result.boxes:
@@ -150,7 +167,7 @@ class PredictionService:
                 record.pop("annotated_url")
                 if zoom:
                     # With a board the boxes are in crop pixels; None means the whole frame was judged.
-                    record["zoom"] = board and {k: board[k] for k in ("matrix", "size", "corners_px")}
+                    record["zoom"] = board and {k: board[k] for k in ("matrix", "size", "corners_px", "board", "held")}
                 return record
             from PIL import Image
             self._store(destination, record, image, Image.fromarray(result.plot()[..., ::-1]))
@@ -197,24 +214,44 @@ class PredictionService:
         return record
 
     @staticmethod
-    def board_crop(image):
+    def zoom_hold(value):
+        """The board of the previous live answer: {"center": [x, y], "angle": deg, "size": [w, h]}."""
+        try:
+            numbers = [float(v) for v in (*value["center"], value["angle"], *value["size"])]
+        except (KeyError, TypeError, ValueError) as error:
+            raise InferenceError("zoom.board 값이 올바르지 않습니다.") from error
+        if len(numbers) != 5 or not all(math.isfinite(v) for v in numbers) or min(numbers[3:]) <= 0:
+            raise InferenceError("zoom.board 값이 올바르지 않습니다.")
+        return {"center": numbers[:2], "angle": numbers[2], "size": numbers[3:]}
+
+    @staticmethod
+    def board_crop(image, hold=None):
         """The upright board cut from the frame without scaling, or None if no board is visible.
 
         Cropping adds no detail, but the model then sees the board at the full resolution of the
         camera and filling its input, as in training, instead of a small board in a shrunken frame.
-        matrix maps frame pixels to crop pixels (2 x 3 affine).
+        Its outline wavers by a few pixels between frames (noise, glare on the edge); while the board
+        stays within ZOOM_HOLD of `hold`, the same cut is used again, so the picture and the boxes
+        stand still. matrix maps frame pixels to crop pixels (2 x 3 affine).
         """
         import numpy as np
         from PIL import Image
-        from pcb_line_vision import BoardNotFound, locate_board
+        from pcb_line_vision import Board, BoardNotFound, locate_board
         frame = np.asarray(image)
         try:
             board = locate_board(frame)
         except BoardNotFound:
             return None
+        held = bool(hold) and steady(hold, board)
+        if held:
+            import cv2
+            corners = cv2.boxPoints((tuple(hold["center"]), tuple(hold["size"]), hold["angle"]))
+            board = Board(tuple(hold["center"]), hold["angle"], tuple(hold["size"]),
+                          [[float(x), float(y)] for x, y in corners])
         crop, to_frame = board.crop(frame)
         return {"image": Image.fromarray(crop), "matrix": np.linalg.inv(to_frame)[:2].tolist(),
-                "size": [crop.shape[1], crop.shape[0]], "corners_px": board.corners}
+                "size": [crop.shape[1], crop.shape[0]], "corners_px": board.corners, "held": held,
+                "board": {"center": list(board.center), "angle": board.angle, "size": list(board.size)}}
 
     @staticmethod
     def decode_image(raw):

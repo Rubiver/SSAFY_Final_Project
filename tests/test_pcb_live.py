@@ -48,12 +48,12 @@ class LiveTests(TestCase):
         self.assertEqual(self.service.history()["records"],[])
         self.assertFalse(list(self.root.glob("runs/pcb/*/uploads")))
 
-    def _frame_payload(self, board=True, zoom=True):
+    def _frame_payload(self, board=True, zoom=True, center=(1300,500)):
         import cv2, numpy as np
         frame=np.full((1080,1920,3),30,np.uint8)
         if board:
             # A tilted green board, smaller than a third of the frame, as seen from far away.
-            corners=cv2.boxPoints(((1300,500),(520,400),12)).astype(np.int32)
+            corners=cv2.boxPoints((center,(520,400),12)).astype(np.int32)
             cv2.fillPoly(frame,[corners],(30,120,60))
         buffer=io.BytesIO()
         Image.fromarray(frame).save(buffer,format="PNG")
@@ -74,6 +74,26 @@ class LiveTests(TestCase):
         self.assertAlmostEqual(center[0],judged.width/2,delta=3)
         self.assertAlmostEqual(center[1],judged.height/2,delta=3)
         self.assertEqual((record["width"],record["height"]),(1920,1080))
+
+    def test_board_zoom_holds_its_cut_while_the_board_stays(self):
+        result=SimpleNamespace(boxes=[],names={0:"spur"},speed={"inference":1.})
+        with patch.object(self.service,"run_model",return_value=(result,"cpu")):
+            first=self.service.predict(self._frame_payload(),persist=False)["zoom"]
+            self.assertFalse(first["held"])
+            board=first["board"]
+            # The outline wavers by a few pixels: the same cut is used again, to the pixel.
+            wobble={**board,"center":[board["center"][0]+4,board["center"][1]-3],"angle":board["angle"]+0.8}
+            again=self.service.predict(self._frame_payload(zoom=wobble),persist=False)["zoom"]
+            self.assertTrue(again["held"])
+            self.assertEqual(again["board"],wobble)
+            self.assertEqual(again["size"],first["size"])
+            # The board moved on: the cut follows it.
+            moved=self.service.predict(self._frame_payload(zoom=board,center=(1000,520)),persist=False)["zoom"]
+            self.assertFalse(moved["held"])
+            self.assertAlmostEqual(moved["board"]["center"][0],1000,delta=3)
+            for bad in ({"center":[1,2]},{**board,"size":[0,10]},{**board,"angle":"x"},[1,2]):
+                with self.assertRaises(InferenceError):
+                    self.service.predict(self._frame_payload(zoom=bad),persist=False)
 
     def test_board_zoom_without_board_falls_back_and_says_so(self):
         result=SimpleNamespace(boxes=[],names={0:"spur"},speed={"inference":1.})
