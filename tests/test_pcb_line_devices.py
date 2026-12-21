@@ -144,6 +144,7 @@ class FakeDobot(FakeSerial):
         self.line, self.position, self.moving_to = line, [200.0, 0.0, 10.0], None
         self.index, self.done, self.running = 0, 0, False
         self.suction = self.holding = False
+        self.tool = None                            # end effector X offset, unset after power-on
         self.alarm, self.frozen, self.log = b"\0" * 16, False, []
 
     def handle(self, data):
@@ -161,6 +162,9 @@ class FakeDobot(FakeSerial):
         elif command == 21:
             assert ctrl == 1
             self.alarm = b"\0" * 16
+        elif command == 60:
+            assert ctrl == 1 and len(params) == 12
+            self.tool = struct.unpack("<3f", params)
         elif command == 62:
             assert ctrl == 1 and params[0] == 1
             self.suction = bool(params[1])
@@ -753,6 +757,17 @@ class DriverTests(TestCase):
             self.assertIn("TCP  x 200.00  y 0.00  z 10.00 mm", output.getvalue())
             self.assertIn("관절 J1(베이스 회전) 0.00°", output.getvalue())
             self.assertIn(expected, output.getvalue())
+
+    def test_every_connection_puts_the_coordinates_at_the_suction_cup(self):
+        # On the real cell the Dobot reported the forearm's end: x 149.9 where the cup is at 209.6.
+        fake = FakeDobot(self.line)
+        with patch.object(hw, "open_serial", lambda port, rate: fake):
+            hw.open_dobot("port")
+        self.assertAlmostEqual(fake.tool[0], 59.7, places=4)
+        self.assertEqual(fake.tool[1:], (0.0, 0.0))
+        from pcb_line_sim import dobot_fk, dobot_ik
+        self.assertEqual([round(v, 1) for v in dobot_ik(209.6, 0, 100.08)], [0.0, 3.0, 13.7])    # its joints
+        self.assertAlmostEqual(dobot_fk(-0.01, 3.02, 13.67)[0], 209.6, delta=.1)
 
     def test_dobot_lift_checks_every_point_before_moving(self):
         arm = hw.DobotArm(self.link, CONFIG["dobot"], self.sleep, lambda: False)

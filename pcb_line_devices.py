@@ -261,6 +261,27 @@ class DobotLink:
     def suction(self, on):
         self.call(62, self.WRITE, bytes([1, bool(on)]))
 
+    def use_suction_cup(self):
+        """Make every pose and target the tip of the suction cup, not the end of the forearm.
+
+        The cup sits TOOL_OFFSET mm beyond the forearm. A Dobot without this setting reports the
+        forearm's end: then a straight move keeps that point on its line while the cup swings off
+        it (4 mm of X over 60 mm of Y), and the reach checks disagree with the robot.
+        """
+        from pcb_line_sim import TOOL_OFFSET
+        self.call(60, self.WRITE, struct.pack("<3f", TOOL_OFFSET, 0.0, 0.0))
+
+
+def open_dobot(port):
+    """Connect to the Dobot with coordinates at the suction cup tip."""
+    link = DobotLink(open_serial(port, 115200))
+    try:
+        link.use_suction_cup()
+    except DeviceFault:
+        link.serial.close()
+        raise
+    return link
+
 
 class DobotArm(Device):
     """Dobot Magician over its serial protocol.
@@ -1217,7 +1238,7 @@ class HardwareCell:
             raise DeviceFault("카메라-Dobot 캘리브레이션이 없습니다. pcb_line.py calibrate를 먼저 실행하세요.")
         self.calibration = Calibration.load(path)
         try:
-            link = DobotLink(open_serial(self.config["dobot"]["port"], 115200))
+            link = open_dobot(self.config["dobot"]["port"])
             self.dobot = self._add(DobotArm(link, self.config["dobot"], wait, lambda: self.camera.board_visible()))
             self.camera = self._add(RealSense(self.config["camera"], wait))
             self.camera.calibration = self.calibration
@@ -1287,7 +1308,7 @@ def cmd_check(args):
     config, failed = load_config(motion=False), False
 
     def dobot():
-        link = DobotLink(open_serial(config["dobot"]["port"], 115200))
+        link = open_dobot(config["dobot"]["port"])
         from pcb_line_sim import dobot_fk
         pose = link.pose()
         error = math.dist(dobot_fk(*pose[4:7]), pose[:3])
@@ -1569,7 +1590,7 @@ def cmd_snapshot(args):
 def cmd_pose(args):
     """Tool position, the four joint angles, and what they mean for a locked X. No motion."""
     config = load_config(motion=False)["dobot"]
-    link = DobotLink(open_serial(config["port"], 115200))
+    link = open_dobot(config["port"])
     try:
         x, y, z, r, *joints = link.pose()
     finally:
@@ -1579,7 +1600,9 @@ def cmd_pose(args):
     print("관절 J1(베이스 회전) {:.2f}°  J2(뒤팔) {:.2f}°  J3(앞팔) {:.2f}°  J4(손목) {:.2f}°".format(*joints))
     from pcb_line_sim import dobot_fk
     fx, fy, fz = dobot_fk(*joints[:3])
-    print(f"관절로 계산한 TCP  x {fx:.1f}  y {fy:.1f}  z {fz:.1f} mm (보고값과 몇 mm 차이는 정상: 공구 길이 가정)")
+    gap = math.dist((fx, fy, fz), (x, y, z))
+    print(f"관절로 계산한 흡착컵 끝  x {fx:.1f}  y {fy:.1f}  z {fz:.1f} mm · 보고값과 {gap:.1f} mm 차이" +
+          (" (일치: 좌표는 흡착컵 끝 기준)" if gap < 2 else " → 공구 설정이나 팔 길이 모델을 확인하세요"))
     lock = config.get("lock_x_mm")
     if lock is None:
         print(f"X를 고정하려면 pcb_line_devices.json의 dobot에 \"lock_x_mm\": {x:.1f} 를 넣으세요.")
@@ -1590,7 +1613,7 @@ def cmd_pose(args):
 
 def cmd_home(args):
     _confirm("Dobot이 원점 복귀를 하며 크게 회전합니다.")
-    link = DobotLink(open_serial(load_config(motion=False)["dobot"]["port"], 115200))
+    link = open_dobot(load_config(motion=False)["dobot"]["port"])
     arm = DobotArm(link, {}, time.sleep, None)
 
     def run():
@@ -1629,7 +1652,7 @@ def cmd_lift(args):
         print(f"X 고정: x는 {lock:.1f} mm 그대로, y와 z만 직선으로 움직입니다 (PCB 중심과 x 차이 {found['x_mm'] - lock:+.1f} mm)")
     _confirm(f"Dobot이 이 좌표로 내려가 PCB를 흡착하고 {args.height:g} mm 올린 뒤 {args.hold:g}초 유지하고 " +
              ("그 자리에서 놓습니다(떨어뜨림)." if args.drop else "다시 내려놓습니다."))
-    link = DobotLink(open_serial(config["dobot"]["port"], 115200))
+    link = open_dobot(config["dobot"]["port"])
     arm = DobotArm(link, config["dobot"], time.sleep, lambda: False)
 
     def run():
@@ -1647,7 +1670,7 @@ def cmd_lift(args):
 
 def cmd_release(args):
     """Stop the Dobot queue and turn the suction off, e.g. after a stop with a board still held."""
-    link = DobotLink(open_serial(load_config(motion=False)["dobot"]["port"], 115200))
+    link = open_dobot(load_config(motion=False)["dobot"]["port"])
     try:
         link.force_stop()
         link.suction(False)
@@ -1687,7 +1710,7 @@ def cmd_calibrate(args):
     """Pair camera pixels with Dobot positions by hand and save the camera-to-Dobot transform."""
     config = load_config(motion=False)
     camera = RealSense({**config["camera"], "roi": []}, time.sleep)     # markers may lie outside the roi
-    link = DobotLink(open_serial(config["dobot"]["port"], 115200))
+    link = open_dobot(config["dobot"]["port"])
     pixels, robot, heights = [], [], []
     print("마커(작은 점 스티커 등)를 PCB 윗면과 같은 높이에, 보드가 멈추는 자리를 둘러싸게 5곳 이상 놓습니다.\n"
           "한 점마다: ① 팔을 화면 밖으로 치우고 화면에서 마커 중심을 클릭 → Enter (건너뛰기 Esc)\n"
@@ -1778,7 +1801,7 @@ def cmd_motion(args):
                 return True
         else:
             camera.calibration = Calibration.load(state_dir(ROOT) / "calibration.json")
-            link = DobotLink(open_serial(config["dobot"]["port"], 115200))
+            link = open_dobot(config["dobot"]["port"])
             dobot = DobotArm(link, config["dobot"], time.sleep, camera.board_visible)
             devices, first = [dobot], dobot.prepare
 
