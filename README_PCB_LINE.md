@@ -265,6 +265,7 @@ ls -l /dev/serial/by-id/
 | 1 | `check` | 전 장비 연결. 라즈베리파이 왕복은 최대 550 ms 미만이어야 하고, 짧을수록 정지 위치가 정확함 | 없음 |
 | 2 | `home` | Dobot 원점 복귀 | **있음** |
 | 3 | `snapshot`, `pose` | 마커 5점 이상의 픽셀과 Dobot 좌표를 CSV로 작성 → `python pcb_line.py calibrate markers.csv` | 없음 |
+| 3-1 | `watch` | 벨트를 움직이지 않고 카메라가 보는 보드, roi, 멈추는 범위, 방향(x/y)을 확인. 보드를 손으로 밀어 봄 | 없음 |
 | 4 | `belt --stop-only` | 벨트 방향, 보드가 화면 중앙에서 멈추는지. 벨트·카메라 설정만 있으면 되고, 멈춘 위치를 출력 | **있음** |
 | 4-1 | `belt` | 위에 더해 배출 거리(`release_mm`, `speed_mm_s` 필요) | **있음** |
 | 5 | `pick --repeat 20` | 흡착 성공률 | **있음** |

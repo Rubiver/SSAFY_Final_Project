@@ -4,6 +4,7 @@ Each class has the methods of its simulated counterpart in pcb_line_sim.py.
 
   python pcb_line_devices.py check        # connect and read every device, no motion
   python pcb_line_devices.py snapshot     # save one camera frame
+  python pcb_line_devices.py watch        # live view of what the belt stop sees (no motion)
   python pcb_line_devices.py pose         # current Dobot coordinates (for calibration markers)
   python pcb_line_devices.py teach        # record the SO-ARM101 poses by hand
   python pcb_line_devices.py home         # Dobot homing          (moves the robot)
@@ -645,17 +646,22 @@ class RealSense(Device):
         None unless a whole board is in the next frame, clear of the image and roi edges.
         """
         frame = self._frame()
+        board, whole = self.find_board(frame)
+        if not whole:
+            return None
+        axis = "xy".index(self.config["belt_axis"])
+        return board.center[axis] / (frame.shape[1], frame.shape[0])[axis] - 0.5
+
+    def find_board(self, frame):
+        """(board or None, whether all of it lies clear of the image and roi edges)."""
         try:
             board = locate_board(frame)
         except BoardNotFound:
-            return None
+            return None, False
         height, width = frame.shape[:2]
         x0, y0, x1, y1 = self.config["roi"] or (0, 0, width, height)
         margin = self.EDGE_MARGIN * width
-        if not all(x0 + margin <= x <= x1 - margin and y0 + margin <= y <= y1 - margin for x, y in board.corners):
-            return None
-        axis = "xy".index(self.config["belt_axis"])
-        return board.center[axis] / (width, height)[axis] - 0.5
+        return board, all(x0 + margin <= x <= x1 - margin and y0 + margin <= y <= y1 - margin for x, y in board.corners)
 
     def close(self):
         self.pipeline.stop()
@@ -1168,6 +1174,75 @@ def cmd_check(args):
     raise SystemExit(failed)
 
 
+def watch_picture(frame, board, whole, roi, axis):
+    """What the belt stop sees: roi, the centre line with its stop band, the board and its offset."""
+    import cv2
+    import numpy as np
+    image = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+    height, width = image.shape[:2]
+    x0, y0, x1, y1 = roi or (0, 0, width, height)
+    cv2.rectangle(image, (x0, y0), (x1, y1), (0, 215, 255), 3)
+    lines = []
+    for name, size in (("x", width), ("y", height)):
+        if axis in (None, name):
+            band = round(Conveyor.CENTER * size)
+            if name == "x":
+                cv2.rectangle(image, (size // 2 - band, y0), (size // 2 + band, y1), (255, 200, 0), 2)
+            else:
+                cv2.rectangle(image, (x0, size // 2 - band), (x1, size // 2 + band), (255, 200, 0), 2)
+    if board is None:
+        lines.append("no board in roi")
+    else:
+        cv2.polylines(image, [np.int32(board.corners)], True, (0, 220, 0) if whole else (0, 140, 255), 4)
+        center = board.center
+        offsets = {name: center[i] / (width, height)[i] - 0.5 for i, name in enumerate("xy")}
+        lines.append(f"board {max(board.size):.0f} px" + ("" if whole else "  (cut off by the roi or image edge)"))
+        lines.append("  ".join(f"{name} offset {value * 100:+.1f}%" for name, value in offsets.items()
+                               if axis in (None, name)) + f"  (stop within +-{Conveyor.CENTER * 100:.0f}%)")
+    for row, text in enumerate(lines):
+        cv2.putText(image, text, (20, 50 + 45 * row), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 6, cv2.LINE_AA)
+        cv2.putText(image, text, (20, 50 + 45 * row), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 2, cv2.LINE_AA)
+    return image
+
+
+def cmd_watch(args):
+    """Live camera with what the belt stop sees, without moving anything. Slide a board by hand."""
+    import cv2
+    camera_config = load_config(motion=False)["camera"]
+    axis = camera_config.get("belt_axis") if camera_config.get("belt_axis") in ("x", "y") else None
+    device = RealSense(camera_config, time.sleep)
+    window, shown, printed = "belt watch (q: quit)", True, 0.0
+    print("보드를 손으로 벨트 위에서 밀어 보세요. 노란 사각형=roi, 파란 띠=멈추는 범위, 초록=보드 전체가 보임, 주황=잘림. q로 종료")
+    try:
+        while True:
+            frame = device._frame()
+            board, whole = device.find_board(frame)
+            if time.monotonic() - printed > 0.5:
+                printed = time.monotonic()
+                if board is None:
+                    print("보드 없음")
+                else:
+                    center = [round(v) for v in board.center]
+                    offsets = [board.center[i] / frame.shape[1 - i] - 0.5 for i in (0, 1)]
+                    print(f"보드 중심 {center} px, 긴 변 {max(board.size):.0f} px, "
+                          f"x {offsets[0] * 100:+.1f}% / y {offsets[1] * 100:+.1f}%" + ("" if whole else " · 잘림(정지 판단 안 함)"))
+            if shown:
+                try:
+                    picture = watch_picture(frame, board, whole, camera_config["roi"], axis)
+                    cv2.imshow(window, cv2.resize(picture, None, fx=0.5, fy=0.5))
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        break
+                except cv2.error:
+                    shown = False                  # no display (SSH): keep printing
+                    print("화면을 띄울 수 없어 숫자만 출력합니다. Ctrl+C로 종료")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        device.close()
+        if shown:
+            cv2.destroyAllWindows()
+
+
 def cmd_snapshot(args):
     from PIL import Image
     device = RealSense(load_config(motion=False)["camera"], time.sleep)
@@ -1287,7 +1362,7 @@ def cmd_motion(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, action in (("check", cmd_check), ("snapshot", cmd_snapshot), ("pose", cmd_pose),
+    for name, action in (("check", cmd_check), ("snapshot", cmd_snapshot), ("watch", cmd_watch), ("pose", cmd_pose),
                          ("home", cmd_home), ("teach", cmd_teach)):
         commands.add_parser(name).set_defaults(run=action)
     for name in ("belt", "pick", "arm"):

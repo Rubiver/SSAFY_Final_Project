@@ -432,6 +432,33 @@ class DriverTests(TestCase):
         camera.config["belt_axis"] = "y"
         self.assertTrue(across < -.08 and abs(camera.board_offset()) < .03)
 
+    def test_watch_shows_the_board_and_its_offset_without_moving_anything(self):
+        import cv2
+        frame = FakeCamera(CONFIG["camera"], self.sleep).picture("OK", (230, -25, 4))
+        shown = []
+
+        def camera(config, wait):
+            device = FakeCamera(config, self.sleep)
+            device._frame = lambda: frame
+            return device
+        output = io.StringIO()
+        with TemporaryDirectory() as temp:
+            (Path(temp) / hw.CONFIG_NAME).write_text(json.dumps({**CONFIG, "camera": {**CONFIG["camera"], "belt_axis": None}}))
+            load = hw.load_config
+            with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), \
+                 patch.object(hw, "RealSense", camera), patch.object(cv2, "imshow", lambda name, image: shown.append(image)), \
+                 patch.object(cv2, "waitKey", lambda delay: ord("q")), patch.object(cv2, "destroyAllWindows", lambda: None), \
+                 redirect_stdout(output):
+                hw.cmd_watch(SimpleNamespace())
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(shown[0].shape[:2], (540, 960))
+        self.assertRegex(output.getvalue(), r"보드 중심 \[\d+, \d+\] px, 긴 변 \d+ px, x [+-]\d+\.\d% / y [+-]\d+\.\d%")
+        self.assertEqual(self.line.motor.log, [])
+        board, whole = FakeCamera(CONFIG["camera"], self.sleep).find_board(frame)
+        self.assertTrue(whole)
+        picture = hw.watch_picture(frame, None, False, [], "x")
+        self.assertEqual(picture.shape, frame.shape)
+
     def test_belt_timeout_operator_stop_and_slipping(self):
         belt = self.belt(feed_timeout_s=.05)
         with self.assertRaisesRegex(hw.DeviceFault, "중앙에 오지"):
