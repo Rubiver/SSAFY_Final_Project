@@ -22,8 +22,8 @@
     "width": 1920,
     "height": 1080,
     "fps": 30,
-    "exposure": 156,
-    "white_balance": 4600,
+    "exposure": 90,
+    "white_balance": 6100,
     "belt_axis": null,
     "roi": []
   },

@@ -848,6 +848,184 @@ class ConfigTests(TestCase):
             with self.assertRaisesRegex(hw.DeviceFault, "camera.belt_axis"):
                 hw.load_config(temp, **belt_only, optional={"conveyor.release_mm", "conveyor.speed_mm_s"})
 
+    def test_camera_auto_and_roi_validation(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / hw.CONFIG_NAME
+            valid = copy.deepcopy(CONFIG)
+            valid["camera"].update(exposure="auto", white_balance="auto", roi=[120, 190, 1880, 910])
+            path.write_text(json.dumps(valid))
+            self.assertEqual(hw.load_config(temp), valid)
+            for field in ("exposure", "white_balance"):
+                for bad in (0, -10, "manual", True):
+                    invalid = copy.deepcopy(CONFIG)
+                    invalid["camera"][field] = bad
+                    path.write_text(json.dumps(invalid))
+                    with self.assertRaisesRegex(hw.DeviceFault, f"camera\\.{field}"):
+                        hw.load_config(temp)
+            for bad_roi in ([100, 100, 100, 200], [-1, 0, 100, 100], [0, 0, 2000, 100], [0, 0, 100], "bad"):
+                invalid = copy.deepcopy(CONFIG)
+                invalid["camera"]["roi"] = bad_roi
+                path.write_text(json.dumps(invalid))
+                with self.assertRaisesRegex(hw.DeviceFault, "camera\\.roi"):
+                    hw.load_config(temp)
+
+
+class RealSenseOptionTests(TestCase):
+    @staticmethod
+    def _fake_rs(fail_on_option=False):
+        calls = {"options": [], "wait_for_frames": 0, "stopped": 0}
+        ranges = {
+            "exposure": SimpleNamespace(min=1, max=10000, step=1),
+            "white_balance": SimpleNamespace(min=2800, max=6500, step=10),
+        }
+
+        class FakeSensor:
+            def get_option_range(self, option):
+                return ranges[option]
+
+            def set_option(self, option, value):
+                calls["options"].append((option, value))
+                if fail_on_option:
+                    raise RuntimeError("option rejected")
+
+        class FakePipeline:
+            def start(self, stream):
+                return SimpleNamespace(get_device=lambda: SimpleNamespace(first_color_sensor=lambda: FakeSensor()))
+
+            def wait_for_frames(self, timeout):
+                calls["wait_for_frames"] += 1
+                return SimpleNamespace()
+
+            def stop(self):
+                calls["stopped"] += 1
+
+        class FakeConfig:
+            def enable_device(self, serial):
+                pass
+
+            def enable_stream(self, *args):
+                pass
+
+        fake_rs = SimpleNamespace(
+            pipeline=FakePipeline,
+            config=FakeConfig,
+            stream=SimpleNamespace(color="color"),
+            format=SimpleNamespace(rgb8="rgb8"),
+            option=SimpleNamespace(
+                enable_auto_exposure="enable_auto_exposure",
+                exposure="exposure",
+                enable_auto_white_balance="enable_auto_white_balance",
+                white_balance="white_balance",
+            ),
+        )
+        return fake_rs, calls
+
+    def test_auto_white_balance_warms_up_and_measures_belt(self):
+        import sys
+        fake_rs, calls = self._fake_rs()
+        cfg = {**CONFIG["camera"], "exposure": 90, "white_balance": "auto"}
+        with patch.dict(sys.modules, {"pyrealsense2": fake_rs}), patch.object(hw.RealSense, "measure_belt") as measure:
+            cam = hw.RealSense(cfg, lambda _: None)
+        self.assertEqual(calls["options"], [
+            ("enable_auto_exposure", 0),
+            ("exposure", 90),
+            ("enable_auto_white_balance", 1),
+        ])
+        self.assertEqual(calls["wait_for_frames"], hw.RealSense.AUTO_WARMUP_FRAMES)
+        measure.assert_called_once()
+        cam.close()
+        self.assertEqual(calls["stopped"], 1)
+
+    def test_manual_clamped_set_colour_skips_warmup(self):
+        import sys
+        fake_rs, calls = self._fake_rs()
+        cfg = {**CONFIG["camera"], "exposure": 90, "white_balance": 7000}
+        with patch.dict(sys.modules, {"pyrealsense2": fake_rs}), patch.object(hw.RealSense, "measure_belt"):
+            cam = hw.RealSense(cfg, lambda _: None)
+        self.assertEqual(calls["options"], [
+            ("enable_auto_exposure", 0),
+            ("exposure", 90),
+            ("enable_auto_white_balance", 0),
+            ("white_balance", 6500),
+        ])
+        self.assertEqual(calls["wait_for_frames"], 0)
+        cam.close()
+
+    def test_option_runtime_error_stops_pipeline(self):
+        import sys
+        fake_rs, calls = self._fake_rs(fail_on_option=True)
+        with patch.dict(sys.modules, {"pyrealsense2": fake_rs}), patch.object(hw.RealSense, "measure_belt"):
+            with self.assertRaises(hw.DeviceFault):
+                hw.RealSense({**CONFIG["camera"], "exposure": 90, "white_balance": "auto"}, lambda _: None)
+        self.assertEqual(calls["stopped"], 1)
+
+    def test_cmd_snapshot_overrides_and_saves_roi_and_colour(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            base_cfg = copy.deepcopy(CONFIG)
+            base_cfg["camera"].update(exposure=156, white_balance=4600, roi=[])
+            (root / hw.CONFIG_NAME).write_text(json.dumps(base_cfg), encoding="utf-8")
+            captured_cfg = {}
+            out_path = root / "out" / "shot.png"
+
+            class StubCamera:
+                def __init__(self, cfg, wait):
+                    captured_cfg.update(cfg)
+
+                def capture(self):
+                    return Image.new("RGB", (16, 16), (0, 128, 0))
+
+                def close(self):
+                    pass
+
+            args = SimpleNamespace(white_balance="auto", exposure="90", roi="120,190,1880,910", save=True, out=str(out_path))
+            with patch.object(hw, "ROOT", root), patch.object(hw, "RealSense", StubCamera), \
+                 patch.object(Image, "fromarray", side_effect=lambda x: x):
+                hw.cmd_snapshot(args)
+            self.assertEqual(captured_cfg["white_balance"], "auto")
+            self.assertEqual(captured_cfg["exposure"], 90)
+            self.assertEqual(captured_cfg["roi"], [120, 190, 1880, 910])
+            self.assertTrue(out_path.is_file())
+            saved = json.loads((root / hw.CONFIG_NAME).read_text(encoding="utf-8"))["camera"]
+            self.assertEqual((saved["exposure"], saved["white_balance"], saved["roi"]),
+                             (90, "auto", [120, 190, 1880, 910]))
+
+    def test_cmd_watch_drag_roi_clear_and_save(self):
+        import cv2
+        frame = FakeCamera(CONFIG["camera"], self.sleep).picture("OK", (230, -25, 4))
+
+        def camera(config, wait):
+            device = FakeCamera(config, self.sleep)
+            device._frame = lambda: frame
+            device.set_colour = lambda exposure, balance: [exposure if exposure == "auto" else round(exposure),
+                                                           balance if balance == "auto" else round(balance)]
+            return device
+
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / hw.CONFIG_NAME
+            path.write_text(json.dumps(CONFIG))
+            load = hw.load_config
+            keys = iter("rsq")
+            with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), patch.object(hw, "ROOT", Path(temp)), \
+                 patch.object(hw, "RealSense", camera), patch.object(cv2, "imshow", lambda name, image: None), \
+                 patch.object(cv2, "waitKey", lambda delay: ord(next(keys))), \
+                 patch.object(cv2, "selectROI", lambda *a, **kw: (60, 95, 880, 360)), \
+                 patch.object(cv2, "destroyWindow", lambda name: None), \
+                 patch.object(cv2, "destroyAllWindows", lambda: None), redirect_stdout(io.StringIO()):
+                hw.cmd_watch(SimpleNamespace())
+            saved = json.loads(path.read_text())["camera"]
+            self.assertEqual(saved["roi"], [120, 190, 1880, 910])
+
+            keys = iter("csq")
+            with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), patch.object(hw, "ROOT", Path(temp)), \
+                 patch.object(hw, "RealSense", camera), patch.object(cv2, "imshow", lambda name, image: None), \
+                 patch.object(cv2, "waitKey", lambda delay: ord(next(keys))), \
+                 patch.object(cv2, "destroyAllWindows", lambda: None), redirect_stdout(io.StringIO()):
+                hw.cmd_watch(SimpleNamespace())
+            saved = json.loads(path.read_text())["camera"]
+            self.assertEqual(saved["roi"], [])
+
+
 class HardwareLineTests(TestCase):
     """The whole controller on emulated devices."""
 

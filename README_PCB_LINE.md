@@ -251,9 +251,9 @@ ls -l /dev/serial/by-id/
 | `conveyor.port`, `token` | 벨트 상태 포트와 토큰. 라즈베리파이 설정과 같아야 함 |
 | `conveyor.speed_mm_s` | 라즈베리파이에서 `run`으로 잰 속도 |
 | `conveyor.release_mm` | 카메라 정지 위치부터 끝단 스토퍼까지 거리. 정지 위치가 몇 mm씩 달라지므로 조금 길게 |
-| `camera.exposure`, `white_balance` | 현장 조명에서 `snapshot`으로 확인해 고정 |
+| `camera.exposure`, `white_balance` | `"auto"` 또는 양수(기본 `90`, `6100`). `watch`(`a` 자동 WB, `[`/`]`·`-`/`=` 수동 조절, `s` 저장) 또는 `snapshot --white-balance auto --exposure 90 --save`로 확인·저장 |
 | `camera.belt_axis` | 화면에서 보드가 좌우로 움직이면 `"x"`, 위아래로 움직이면 `"y"` |
-| `camera.roi` | 벨트 영역 `[x0, y0, x1, y1]`. 보드는 roi의 가운데에서 멈추므로, 진행 방향으로 보드 길이보다 충분히 길게 잡으세요. 보드 전체가 여유 있게 들어가야 하고, 끝단 스토퍼 위치는 빼야 함. 옆에서 찍으면 화면에 Dobot이 들어오므로 벨트만 남도록 꼭 지정. 빈 값이면 전체 화면 |
+| `camera.roi` | 벨트 영역 `[x0, y0, x1, y1]`. `watch`에서 `r`로 드래그 선택(`c` 초기화, `s` 저장)하거나 `snapshot --roi 120,190,1880,910 --save`로 바로 적용 가능. 보드는 roi의 가운데에서 멈추므로 진행 방향으로 보드 길이보다 충분히 길게 잡고 끝단 스토퍼는 빼야 함. 빈 값이면 전체 화면 |
 
 팔이나 TurtleBot3 없이 시작하려면 `enabled`를 `false`로 둡니다. 모두 확인한 뒤 `workspace_checked`를 `true`로 바꿉니다.
 

@@ -62,6 +62,47 @@ def _missing(value, path=""):
     return []
 
 
+def _camera_setting(value, name):
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        return "auto"
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+        return int(value) if float(value).is_integer() else float(value)
+    raise DeviceFault(f'camera.{name}은 "auto" 또는 0보다 큰 숫자여야 합니다.')
+
+
+def _parse_cli_camera_setting(raw, name):
+    text = str(raw).strip()
+    if text.lower() == "auto":
+        return "auto"
+    try:
+        value = float(text)
+    except ValueError as error:
+        raise DeviceFault(f'camera.{name}은 "auto" 또는 0보다 큰 숫자여야 합니다.') from error
+    return _camera_setting(value, name)
+
+
+def _parse_roi(raw, width=None, height=None):
+    if raw is None or raw == [] or (isinstance(raw, str) and raw.strip().lower() in {"", "none", "clear", "full"}):
+        return []
+    if isinstance(raw, str):
+        parts = [part.strip() for part in raw.split(",")]
+        if len(parts) != 4:
+            raise DeviceFault("camera.roi는 빈 목록([]) 또는 [x0, y0, x1, y1] 정수 4개여야 합니다.")
+        try:
+            x0, y0, x1, y1 = (int(part) for part in parts)
+        except ValueError as error:
+            raise DeviceFault("camera.roi는 빈 목록([]) 또는 [x0, y0, x1, y1] 정수 4개여야 합니다.") from error
+    elif isinstance(raw, (list, tuple)) and len(raw) == 4 and all(type(v) is int for v in raw):
+        x0, y0, x1, y1 = raw
+    else:
+        raise DeviceFault("camera.roi는 빈 목록([]) 또는 [x0, y0, x1, y1] 정수 4개여야 합니다.")
+    if x0 < 0 or y0 < 0 or x0 >= x1 or y0 >= y1:
+        raise DeviceFault("camera.roi 범위가 올바르지 않습니다. (0 <= x0 < x1 <= width, 0 <= y0 < y1 <= height)")
+    if width is not None and x1 > width or height is not None and y1 > height:
+        raise DeviceFault("camera.roi 범위가 올바르지 않습니다. (0 <= x0 < x1 <= width, 0 <= y0 < y1 <= height)")
+    return [x0, y0, x1, y1]
+
+
 def load_config(root=ROOT, motion=True, only=None, optional=()):
     """Read the device settings. Motion needs every measured value and an explicit check mark.
 
@@ -89,8 +130,12 @@ def load_config(root=ROOT, motion=True, only=None, optional=()):
         dobot = config["dobot"]
         if not dobot["belt_z_mm"] < dobot["travel_z_mm"]:
             raise DeviceFault("dobot.travel_z_mm은 belt_z_mm보다 높아야 합니다.")
-    if "camera" in sections and config["camera"]["belt_axis"] not in ("x", "y"):
-        raise DeviceFault('camera.belt_axis는 화면에서 보드가 좌우로 움직이면 "x", 위아래로 움직이면 "y"입니다.')
+    if "camera" in sections:
+        if config["camera"]["belt_axis"] not in ("x", "y"):
+            raise DeviceFault('camera.belt_axis는 화면에서 보드가 좌우로 움직이면 "x", 위아래로 움직이면 "y"입니다.')
+        _camera_setting(config["camera"]["exposure"], "exposure")
+        _camera_setting(config["camera"]["white_balance"], "white_balance")
+        _parse_roi(config["camera"].get("roi", []), config["camera"].get("width"), config["camera"].get("height"))
     return config
 
 
@@ -598,6 +643,7 @@ def stop_point(roi, shape, axis):
 class RealSense(Device):
     name = "카메라 (D435i)"
     EDGE_MARGIN = 0.01                             # fraction of the frame width
+    AUTO_WARMUP_FRAMES = 25
     calibration = belt = None
 
     def __init__(self, config, wait):
@@ -606,6 +652,9 @@ class RealSense(Device):
             import pyrealsense2 as rs
         except ImportError as error:
             raise DeviceFault("pyrealsense2가 없습니다. requirements-line-ubuntu.txt를 설치하세요.") from error
+        exposure = _camera_setting(config["exposure"], "exposure")
+        white_balance = _camera_setting(config["white_balance"], "white_balance")
+        _parse_roi(config.get("roi", []), config.get("width"), config.get("height"))
         self.config, self.pipeline = config, rs.pipeline()
         stream = rs.config()
         if config["serial"]:
@@ -614,11 +663,12 @@ class RealSense(Device):
         try:
             sensor = self.pipeline.start(stream).get_device().first_color_sensor()
             self.sensor, self.rs = sensor, rs
-            # Fixed exposure and white balance keep the verdict from drifting with the room light.
-            sensor.set_option(rs.option.enable_auto_exposure, 0)
-            sensor.set_option(rs.option.enable_auto_white_balance, 0)
-            self.set_colour(config["exposure"], config["white_balance"])
+            self.set_colour(exposure, white_balance)
         except RuntimeError as error:
+            try:
+                self.pipeline.stop()
+            except RuntimeError:
+                pass
             raise DeviceFault(f"D435i를 시작할 수 없습니다. USB 3 포트와 해상도를 확인하세요: {error}") from error
         self.belt = None
         self.measure_belt()
@@ -635,14 +685,31 @@ class RealSense(Device):
         return self.belt
 
     def set_colour(self, exposure, white_balance):
-        """Fix exposure and white balance (kelvin), clamped to what the sensor accepts. Returns both."""
-        values = []
-        for option, value in ((self.rs.option.exposure, exposure), (self.rs.option.white_balance, white_balance)):
-            limits = self.sensor.get_option_range(option)
-            value = min(max(round(value / limits.step) * limits.step, limits.min), limits.max)
-            self.sensor.set_option(option, value)
-            values.append(int(value))
-        return values
+        """Fix exposure and white balance (kelvin), or set "auto". Returns both applied values."""
+        exposure = _camera_setting(exposure, "exposure")
+        white_balance = _camera_setting(white_balance, "white_balance")
+        if exposure == "auto":
+            self.sensor.set_option(self.rs.option.enable_auto_exposure, 1)
+            result_exposure = "auto"
+        else:
+            self.sensor.set_option(self.rs.option.enable_auto_exposure, 0)
+            limits = self.sensor.get_option_range(self.rs.option.exposure)
+            clamped = min(max(round(exposure / limits.step) * limits.step, limits.min), limits.max)
+            self.sensor.set_option(self.rs.option.exposure, clamped)
+            result_exposure = int(clamped)
+        if white_balance == "auto":
+            self.sensor.set_option(self.rs.option.enable_auto_white_balance, 1)
+            result_wb = "auto"
+        else:
+            self.sensor.set_option(self.rs.option.enable_auto_white_balance, 0)
+            limits = self.sensor.get_option_range(self.rs.option.white_balance)
+            clamped = min(max(round(white_balance / limits.step) * limits.step, limits.min), limits.max)
+            self.sensor.set_option(self.rs.option.white_balance, clamped)
+            result_wb = int(clamped)
+        if result_exposure == "auto" or result_wb == "auto":
+            for _ in range(self.AUTO_WARMUP_FRAMES):
+                self.pipeline.wait_for_frames(2000)
+        return [result_exposure, result_wb]
 
     def capture(self):
         """Return a fresh RGB frame; buffered frames may still show the moving board."""
@@ -1280,7 +1347,8 @@ def cmd_watch(args):
     """Live camera with what the belt stop sees, without moving anything. Slide a board by hand.
 
     Keys: q quit, m show the pixels taken for the board, [ ] white balance -/+ 200 K,
-    - = exposure -/+ 15 %, s save exposure and white balance to the settings file.
+    - = exposure -/+ 15 %, a toggle auto white balance, r drag ROI, c clear ROI,
+    s save exposure, white balance and roi to the settings file.
     """
     import cv2
     config = load_config(motion=False)
@@ -1288,16 +1356,20 @@ def cmd_watch(args):
     axis = camera_config.get("belt_axis") if camera_config.get("belt_axis") in ("x", "y") else None
     device = RealSense(camera_config, time.sleep)
     exposure, balance = camera_config["exposure"], camera_config["white_balance"]
+    manual_exposure = exposure if isinstance(exposure, (int, float)) else 90
+    manual_balance = balance if isinstance(balance, (int, float)) else 6100
     window, shown, printed, masked = "belt watch (q: quit)", True, 0.0, False
     print("보드를 손으로 벨트 위에서 밀어 보세요. 노란 사각형=roi, 파란 띠=멈추는 범위(roi 가운데), "
           "초록=보드 전체가 보임, 주황=잘림.\n"
-          "키: m=보드로 보는 픽셀(빨강) 보기, [와 ]=화이트밸런스 -/+200K, -와 = 는 노출 -/+15%, s=설정 저장, q=종료")
+          "키: m=보드로 보는 픽셀(빨강) 보기, [와 ]=화이트밸런스 -/+200K, -와 = 는 노출 -/+15%, "
+          "a=자동 화이트밸런스 토글, r=ROI 드래그 선택, c=ROI 초기화, s=노출/화이트밸런스/ROI 저장, q=종료")
     try:
         while True:
             frame = device._frame()
             board, whole = device.find_board(frame)
             colour, strength = belt_colour(frame, camera_config["roi"])
-            camera = (f"exposure {exposure}  white balance {balance} K" +
+            wb_text = "auto" if balance == "auto" else f"{balance} K"
+            camera = (f"exposure {exposure}  white balance {wb_text}" +
                       (f"  belt RGB {colour} strength {strength}" if colour else "") +
                       (f"  (pixels near belt {device.belt} ignored)" if device.belt else ""))
             if time.monotonic() - printed > 0.5:
@@ -1328,16 +1400,56 @@ def cmd_watch(args):
                 break
             if key == ord("m"):
                 masked = not masked
-            elif key in (ord("["), ord("]"), ord("-"), ord("=")):
-                balance += {ord("["): -200, ord("]"): 200}.get(key, 0)
-                exposure *= {ord("-"): 1 / 1.15, ord("="): 1.15}.get(key, 1)
+            elif key == ord("a"):
+                balance = manual_balance if balance == "auto" else "auto"
                 exposure, balance = device.set_colour(exposure, balance)
-                print(f"노출 {exposure}, 화이트밸런스 {balance} K, 벨트 색 다시 측정: {device.measure_belt()}")
+                if isinstance(balance, (int, float)):
+                    manual_balance = balance
+                wb_label = "auto" if balance == "auto" else f"{balance} K"
+                print(f"노출 {exposure}, 화이트밸런스 {wb_label}, 벨트 색 다시 측정: {device.measure_belt()}")
+            elif key in (ord("["), ord("]"), ord("-"), ord("=")):
+                if key in (ord("["), ord("]")) and balance == "auto":
+                    balance = manual_balance
+                if key in (ord("-"), ord("=")) and exposure == "auto":
+                    exposure = manual_exposure
+                if key in (ord("["), ord("]")):
+                    balance += {ord("["): -200, ord("]"): 200}[key]
+                if key in (ord("-"), ord("=")):
+                    exposure *= {ord("-"): 1 / 1.15, ord("="): 1.15}[key]
+                exposure, balance = device.set_colour(exposure, balance)
+                if isinstance(exposure, (int, float)):
+                    manual_exposure = exposure
+                if isinstance(balance, (int, float)):
+                    manual_balance = balance
+                wb_label = "auto" if balance == "auto" else f"{balance} K"
+                print(f"노출 {exposure}, 화이트밸런스 {wb_label}, 벨트 색 다시 측정: {device.measure_belt()}")
+            elif key == ord("r"):
+                old_roi = camera_config["roi"]
+                camera_config["roi"] = []
+                raw = device._frame()
+                camera_config["roi"] = old_roi
+                roi_win = "select ROI (Enter: ok, Esc: cancel)"
+                preview = cv2.resize(cv2.cvtColor(raw, cv2.COLOR_RGB2BGR), None, fx=0.5, fy=0.5)
+                try:
+                    rx, ry, rw, rh = cv2.selectROI(roi_win, preview, fromCenter=False, showCrosshair=True)
+                finally:
+                    cv2.destroyWindow(roi_win)
+                if rw > 0 and rh > 0:
+                    new_roi = [max(0, round(rx * 2)), max(0, round(ry * 2)),
+                               min(raw.shape[1], round((rx + rw) * 2)), min(raw.shape[0], round((ry + rh) * 2))]
+                    if new_roi[0] < new_roi[2] and new_roi[1] < new_roi[3]:
+                        camera_config["roi"] = new_roi
+                        device.measure_belt()
+                        print(f"ROI 적용: {new_roi} (s 키로 저장)")
+            elif key == ord("c"):
+                camera_config["roi"] = []
+                device.measure_belt()
+                print("ROI 초기화 (전체 화면, s 키로 저장)")
             elif key == ord("s"):
                 saved = json.loads((ROOT / CONFIG_NAME).read_text(encoding="utf-8"))
-                saved["camera"].update(exposure=exposure, white_balance=balance)
-                (ROOT / CONFIG_NAME).write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
-                print(f"저장: camera.exposure={exposure}, camera.white_balance={balance}")
+                saved["camera"].update(exposure=exposure, white_balance=balance, roi=camera_config["roi"])
+                (ROOT / CONFIG_NAME).write_text(json.dumps(saved, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                print(f"저장: camera.exposure={exposure}, camera.white_balance={balance}, camera.roi={camera_config['roi']}")
     except KeyboardInterrupt:
         pass
     finally:
@@ -1348,14 +1460,43 @@ def cmd_watch(args):
 
 def cmd_snapshot(args):
     from PIL import Image
-    device = RealSense(load_config(motion=False)["camera"], time.sleep)
+    full_config = load_config(root=ROOT, motion=False)
+    camera_cfg = dict(full_config["camera"])
+    if getattr(args, "white_balance", None) is not None:
+        camera_cfg["white_balance"] = _parse_cli_camera_setting(args.white_balance, "white_balance")
+    if getattr(args, "exposure", None) is not None:
+        camera_cfg["exposure"] = _parse_cli_camera_setting(args.exposure, "exposure")
+    if getattr(args, "roi", None) is not None:
+        camera_cfg["roi"] = _parse_roi(args.roi, camera_cfg.get("width"), camera_cfg.get("height"))
+    camera_cfg["exposure"] = _camera_setting(camera_cfg["exposure"], "exposure")
+    camera_cfg["white_balance"] = _camera_setting(camera_cfg["white_balance"], "white_balance")
+    camera_cfg["roi"] = _parse_roi(camera_cfg.get("roi", []), camera_cfg.get("width"), camera_cfg.get("height"))
+    device = RealSense(camera_cfg, time.sleep)
     try:
-        path = state_dir(ROOT) / "snapshot.png"
+        path = Path(args.out) if getattr(args, "out", None) else state_dir(ROOT) / "snapshot.png"
         path.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(device.capture()).save(path)
+        frame = device.capture()
+        Image.fromarray(frame).save(path)
     finally:
         device.close()
-    print(f"저장: {path}")
+    if getattr(args, "save", False):
+        full_config["camera"].update(exposure=camera_cfg["exposure"],
+                                     white_balance=camera_cfg["white_balance"],
+                                     roi=camera_cfg["roi"])
+        (ROOT / CONFIG_NAME).write_text(json.dumps(full_config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"저장: {path} (exposure={camera_cfg['exposure']}, white_balance={camera_cfg['white_balance']}, roi={camera_cfg['roi']})")
+    if getattr(args, "save", False):
+        print(f"설정 저장: {ROOT / CONFIG_NAME}")
+    if hasattr(frame, "shape"):
+        clipped = float((frame >= 250).all(axis=2).mean() * 100)
+        try:
+            board = locate_board(frame)
+            print(f"진단: 흰색 포화 {clipped:.1f}%, 보드 검출 {board.size[0]:.0f}x{board.size[1]:.0f} px "
+                  f"(긴 변 {max(board.size):.0f} px)")
+        except BoardNotFound:
+            print(f"진단: 흰색 포화 {clipped:.1f}%, 보드 미검출")
+        except ImportError:
+            print(f"진단: 흰색 포화 {clipped:.1f}%")
 
 
 def cmd_pose(args):
@@ -1465,9 +1606,16 @@ def cmd_motion(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, action in (("check", cmd_check), ("snapshot", cmd_snapshot), ("watch", cmd_watch), ("pose", cmd_pose),
+    for name, action in (("check", cmd_check), ("watch", cmd_watch), ("pose", cmd_pose),
                          ("home", cmd_home), ("teach", cmd_teach)):
         commands.add_parser(name).set_defaults(run=action)
+    shot = commands.add_parser("snapshot")
+    shot.add_argument("--white-balance", help='화이트밸런스 ("auto" 또는 Kelvin 숫자, 예: 6100)')
+    shot.add_argument("--exposure", help='노출 ("auto" 또는 숫자, 예: 90)')
+    shot.add_argument("--roi", help='벨트 ROI "x0,y0,x1,y1" 또는 "none" (예: 120,190,1880,910)')
+    shot.add_argument("--save", action="store_true", help="적용한 exposure/white_balance/roi를 pcb_line_devices.json에 저장")
+    shot.add_argument("--out", help="저장할 이미지 경로 (기본: .pcb_lab/line/snapshot.png)")
+    shot.set_defaults(run=cmd_snapshot)
     for name in ("belt", "pick", "arm"):
         item = commands.add_parser(name)
         item.add_argument("--repeat", type=int, default=1)
