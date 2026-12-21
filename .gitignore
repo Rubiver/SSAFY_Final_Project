@@ -19,6 +19,7 @@
 !/pcb_line_devices.py
 !/pcb_line_sim.py
 !/pcb_line_vision.py
+!/pcb_print_sheet.py
 !/pcb_train_improved.json
 !/pcb_training.py
 !/pcb_utils.py
