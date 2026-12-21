@@ -758,6 +758,26 @@ class DriverTests(TestCase):
             self.assertIn("관절 J1(베이스 회전) 0.00°", output.getvalue())
             self.assertIn(expected, output.getvalue())
 
+    def test_a_lost_reply_is_asked_again_but_a_move_is_never_sent_twice(self):
+        # Another program on the same port, or a busy USB link, swallows one reply now and then.
+        swallowed = []
+        handle = self.dobot.handle
+
+        def lossy(data):
+            handle(data)
+            if not swallowed:
+                swallowed.append(data[3])
+                self.dobot.out = b""
+        self.dobot.handle = lossy
+        self.assertEqual(len(self.link.pose()), 8)                    # read: asked again
+        self.assertEqual(swallowed, [10])
+        self.link.start_queue()
+        swallowed.clear()                                             # the next reply is the move's
+        sent = self.dobot.index
+        with self.assertRaisesRegex(hw.DeviceFault, "응답하지"):
+            self.link.queue(84, struct.pack("<B4f", 2, 230, 0, 30, 0))
+        self.assertEqual(self.dobot.index, sent + 1)                  # queued once, not twice
+
     def test_every_connection_puts_the_coordinates_at_the_suction_cup(self):
         # On the real cell the Dobot reported the forearm's end: x 149.9 where the cup is at 209.6.
         fake = FakeDobot(self.line)

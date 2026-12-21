@@ -208,12 +208,25 @@ class DobotLink:
     def _exactly(self, count):
         data = self.serial.read(count)
         if len(data) != count:
-            raise DeviceFault("Dobot이 응답하지 않습니다. 전원과 USB 연결을 확인하세요.")
+            raise DeviceFault("Dobot이 응답하지 않습니다. 전원과 USB 연결, 그리고 같은 포트를 쓰는 다른 프로그램"
+                              "(DobotStudio, DobotLab, ROS 드라이버 등)이 꺼져 있는지 확인하세요.")
         return data
 
     def call(self, command, ctrl=READ, params=b""):
         """Send one frame and return the reply parameters. The lock covers one exchange only,
-        so an emergency stop from another thread waits for a single reply at most."""
+        so an emergency stop from another thread waits for a single reply at most.
+
+        A read or setting without a reply is sent once more; a queued command never is, because
+        a lost reply does not mean a lost command and the robot would make the move twice.
+        """
+        try:
+            return self._call(command, ctrl, params)
+        except DeviceFault as error:
+            if ctrl == self.QUEUED or "응답하지" not in str(error):
+                raise
+            return self._call(command, ctrl, params)
+
+    def _call(self, command, ctrl, params):
         with self.lock:
             try:
                 self.serial.reset_input_buffer()
@@ -275,6 +288,7 @@ class DobotLink:
 def open_dobot(port):
     """Connect to the Dobot with coordinates at the suction cup tip."""
     link = DobotLink(open_serial(port, 115200))
+    time.sleep(0.3)                                # let the USB serial settle after opening
     try:
         link.use_suction_cup()
     except DeviceFault:
