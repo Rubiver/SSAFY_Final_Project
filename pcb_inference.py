@@ -108,6 +108,8 @@ class PredictionService:
             raise InferenceError("이미지 인코딩이 올바르지 않습니다.") from error
         if not raw or len(raw) > MAX_IMAGE_BYTES:
             raise InferenceError("이미지는 파일당 12MB 이하여야 합니다.", 413)
+        # Live frames only: judge the board cut from the full-resolution frame, as the line does.
+        zoom = payload.get("zoom") is True and not persist
         signature = sha256(raw + json.dumps([model_info["id"], conf, imgsz]).encode()).hexdigest()
         destination = self.root / "runs" / "pcb" / model_info["dataset"] / "uploads" / request_id
         if not self.lock.acquire(blocking=False):
@@ -119,7 +121,8 @@ class PredictionService:
                     raise InferenceError("같은 요청 ID에 다른 이미지 또는 설정이 사용되었습니다.", 409)
                 return record
             image = self.decode_image(raw)
-            result, device = self.run_model(image, model_info, conf, imgsz)
+            board = self.board_crop(image) if zoom else None
+            result, device = self.run_model(board["image"] if board else image, model_info, conf, imgsz)
             boxes = []
             for box in result.boxes:
                 cls = int(box.cls[0].item())
@@ -145,6 +148,9 @@ class PredictionService:
                 # Live frames must not inflate upload history or fill the disk.
                 record.pop("original_url")
                 record.pop("annotated_url")
+                if zoom:
+                    # With a board the boxes are in crop pixels; None means the whole frame was judged.
+                    record["zoom"] = board and {k: board[k] for k in ("matrix", "size", "corners_px")}
                 return record
             from PIL import Image
             self._store(destination, record, image, Image.fromarray(result.plot()[..., ::-1]))
@@ -189,6 +195,26 @@ class PredictionService:
         self._store(self.root / "runs" / "pcb" / model_info["dataset"] / "uploads" / record_id, record,
                     Image.fromarray(frame), Image.fromarray(annotated))
         return record
+
+    @staticmethod
+    def board_crop(image):
+        """The upright board cut from the frame without scaling, or None if no board is visible.
+
+        Cropping adds no detail, but the model then sees the board at the full resolution of the
+        camera and filling its input, as in training, instead of a small board in a shrunken frame.
+        matrix maps frame pixels to crop pixels (2 x 3 affine).
+        """
+        import numpy as np
+        from PIL import Image
+        from pcb_line_vision import BoardNotFound, locate_board
+        frame = np.asarray(image)
+        try:
+            board = locate_board(frame)
+        except BoardNotFound:
+            return None
+        crop, to_frame = board.crop(frame)
+        return {"image": Image.fromarray(crop), "matrix": np.linalg.inv(to_frame)[:2].tolist(),
+                "size": [crop.shape[1], crop.shape[0]], "corners_px": board.corners}
 
     @staticmethod
     def decode_image(raw):

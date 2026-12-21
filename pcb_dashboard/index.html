@@ -22,6 +22,7 @@
       <button id="camera-refresh" type="button">카메라 목록</button>
       <label>입력 크기<select id="live-imgsz"><option value="640">640 px</option><option value="960">960 px</option><option value="1280" selected>1280 px</option></select></label>
       <label>평균 신뢰도<input id="live-conf" type="number" min="0.01" max="0.99" step="0.01" value="0.25"></label>
+      <label class="follow" title="원본 해상도 프레임에서 보드만 잘라 판정합니다. 화질을 늘리지는 않지만 줄이지도 않습니다."><input id="live-zoom" type="checkbox" checked> 보드 확대 (원본 해상도로 잘라 판정)</label>
     </div>
     <div class="live-views"><figure><figcaption>카메라 원본</figcaption><video id="live-video" autoplay muted playsinline></video></figure><figure><figcaption>마지막 분석 프레임 · 탐지 박스</figcaption><canvas id="live-canvas" width="1280" height="720"></canvas></figure></div>
     <div class="upload-actions"><button id="live-start" type="button" class="primary-button">추론 시작</button><button id="live-stop" type="button" disabled>정지</button><span id="live-status" role="status">카메라 사용 권한은 시작할 때 요청합니다.</span></div>

@@ -1,7 +1,7 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const crypto=require('node:crypto').webcrypto;
 let draws=0;
-const context2d={drawImage(){draws++;},strokeRect(){},fillRect(){},fillText(){},measureText(){return {width:10};}};
+const context2d={drawImage(){draws++;},setTransform(){},strokeRect(){},fillRect(){},fillText(){},measureText(){return {width:10};}};
 class Element {
   constructor(){this.value='';this.dataset={};this.events={};this.videoWidth=1920;this.videoHeight=1080;this.textContent='';}
   addEventListener(name,fn){this.events[name]=fn;}
@@ -43,6 +43,24 @@ const flush=()=>new Promise(setImmediate);
   assert.equal(draws,before,'late inference result must not repaint after stop');
   assert.equal(stopped,2);
   assert.equal(el('live-video').srcObject,null);
+  // Board zoom: full-resolution frames, the crop drawn from the server's matrix, evidence reset per board.
+  el('live-zoom').checked=true;let sent=null,transforms=[];
+  context2d.setTransform=(...m)=>transforms.push(m);
+  ctx.fetch=async(route,options)=>{if(route==='/api/jobs')return {ok:true,json:async()=>({models:[model],job:null})};frameRequests++;sent=JSON.parse(options.body);return new Promise(resolve=>frameResolve=resolve);};
+  await el('live-start').events.click();await flush();
+  assert.equal(sent.zoom,true,'zoom is requested');
+  const zoom={matrix:[[1,0,-100],[0,1,-50]],size:[500,400],corners_px:[[100,50],[600,50],[600,450],[100,450]]};
+  const defect={confidence:.9,class_name:'short',xyxy:[10,10,30,30]};
+  for(let i=0;i<3;i++){frameResolve({ok:true,json:async()=>({...result,boxes:[defect],zoom})});await flush();[...timers.values()].at(-1)();await flush();}
+  assert.deepEqual([el('live-canvas').width,el('live-canvas').height],[500,400],'canvas shows the board crop');
+  assert.deepEqual(transforms.find(m=>m[4]!==0),[1,0,0,1,-100,-50],'crop drawn with the server matrix');
+  assert.match(el('live-verdict').textContent,/불량/,'a steady defect on one board is confirmed');
+  frameResolve({ok:true,json:async()=>({...result,boxes:[defect],zoom:{...zoom,corners_px:zoom.corners_px.map(([x,y])=>[x+900,y])}})});await flush();
+  assert.doesNotMatch(el('live-verdict').textContent,/불량/,'a new board does not inherit the evidence of the last one');
+  [...timers.values()].at(-1)();await flush();
+  frameResolve({ok:true,json:async()=>({...result,boxes:[defect],zoom:null})});await flush();
+  assert.match(el('live-verdict').textContent,/보드를 찾지 못했습니다/,'a frame without a board says so');
+  el('live-stop').events.click();
   const {createLiveFilter}=require('../pcb_dashboard/live_filter.js');
   const box=(confidence,x=100,class_name='short')=>({confidence,class_name,xyxy:[x,100,x+20,120]});
   const run=frames=>{const filter=createLiveFilter({threshold:.25,frames:8});return frames.map(f=>filter.update(f));};
@@ -54,5 +72,5 @@ const flush=()=>new Promise(setImmediate);
   assert.equal(steady.ready,true);
   assert.equal(run([[box(.9)],[box(.9)],[box(.9)]]).at(-1).confirmed[0].class_name,'short','a clear defect is confirmed in three frames');
   assert.equal(run([...Array(8).fill([box(.9)]),...Array(6).fill([])]).at(-1).confirmed.length,0,'a removed board is forgotten');
-  console.log('Live controls: 15 assertions passed');
+  console.log('Live controls: 20 assertions passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

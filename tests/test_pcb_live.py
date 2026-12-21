@@ -48,6 +48,43 @@ class LiveTests(TestCase):
         self.assertEqual(self.service.history()["records"],[])
         self.assertFalse(list(self.root.glob("runs/pcb/*/uploads")))
 
+    def _frame_payload(self, board=True, zoom=True):
+        import cv2, numpy as np
+        frame=np.full((1080,1920,3),30,np.uint8)
+        if board:
+            # A tilted green board, smaller than a third of the frame, as seen from far away.
+            corners=cv2.boxPoints(((1300,500),(520,400),12)).astype(np.int32)
+            cv2.fillPoly(frame,[corners],(30,120,60))
+        buffer=io.BytesIO()
+        Image.fromarray(frame).save(buffer,format="PNG")
+        return {"model_id":self.model["id"],"request_id":"b"*32,"zoom":zoom,
+                "image_base64":base64.b64encode(buffer.getvalue()).decode()}
+
+    def test_board_zoom_judges_the_board_at_camera_resolution(self):
+        import numpy as np
+        result=SimpleNamespace(boxes=[],names={0:"spur"},speed={"inference":1.})
+        with patch.object(self.service,"run_model",return_value=(result,"cpu")) as run:
+            record=self.service.predict(self._frame_payload(),persist=False)
+        judged=run.call_args[0][0]
+        # Cut out, not resized: the crop keeps the board's size in camera pixels.
+        self.assertEqual(record["zoom"]["size"],[judged.width,judged.height])
+        self.assertAlmostEqual(max(judged.size),520*1.03,delta=12)
+        matrix=np.vstack([record["zoom"]["matrix"],[0,0,1]])
+        center=matrix@[1300,500,1]
+        self.assertAlmostEqual(center[0],judged.width/2,delta=3)
+        self.assertAlmostEqual(center[1],judged.height/2,delta=3)
+        self.assertEqual((record["width"],record["height"]),(1920,1080))
+
+    def test_board_zoom_without_board_falls_back_and_says_so(self):
+        result=SimpleNamespace(boxes=[],names={0:"spur"},speed={"inference":1.})
+        with patch.object(self.service,"run_model",return_value=(result,"cpu")) as run:
+            missing=self.service.predict(self._frame_payload(board=False),persist=False)
+            plain=self.service.predict(self._frame_payload(zoom=False),persist=False)
+        self.assertIsNone(missing["zoom"])
+        self.assertNotIn("zoom",plain)
+        self.assertEqual(run.call_args_list[0][0][0].size,(1920,1080))
+        self.assertEqual(run.call_args_list[1][0][0].size,(1920,1080))
+
     def test_evaluation_serializes_with_inference_and_reports_failure(self):
         entered,finish=Event(),Event()
         def process(*args,**kwargs):
