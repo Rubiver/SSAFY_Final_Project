@@ -713,6 +713,47 @@ class DriverTests(TestCase):
         self.assertEqual(moves[-1], (230, 5, 30, line))
         self.assertFalse(self.dobot.suction or self.dobot.holding)
 
+    def test_locked_x_never_moves_along_x(self):
+        self.dobot.position = [230.6, 0.0, 10.0]                        # where homing left it
+        self.line.on_belt = "NG"                                        # lies at x 230, y 5
+        config = {**CONFIG["dobot"], "lock_x_mm": 230.0}
+        arm = hw.DobotArm(self.link, config, self.sleep, lambda: False)
+        moves, original = [], arm._move
+        arm._move = lambda x, y, z, mode: moves.append((x, y, z, mode)) or original(x, y, z, mode)
+        sent = []
+        queue = self.link.queue
+        self.link.queue = lambda command, params: sent.append(struct.unpack("<B4f", params)) or queue(command, params)
+        arm.start()
+        arm.lift(233.0, 5, 50, 0)                                       # the camera saw it 3 mm further out
+        self.assertTrue(moves)
+        self.assertEqual({round(x, 3) for x, *_ in moves}, {230.6})     # the X it stood on, never another
+        self.assertEqual({mode for mode, *_ in sent}, {hw.DobotArm.LINEAR_MOVE})    # no joint moves at all
+        self.assertAlmostEqual(arm.last["seen_x_mm"], 233.0)
+        # A board too far off the line, a bin elsewhere, or a robot not on the line: no motion at all.
+        count = len(sent)
+        with self.assertRaisesRegex(hw.DeviceFault, "고정 X선"):
+            arm.lift(240.0, 5, 50, 0)
+        with self.assertRaisesRegex(hw.DeviceFault, "고정되어"):
+            arm.sort(230.6, 5, 0)                                       # the reject bin is at x 60
+        self.assertEqual(len(sent), count)
+        self.dobot.position = [215.0, 0.0, 10.0]
+        with self.assertRaisesRegex(hw.DeviceFault, "고정입니다"):
+            hw.DobotArm(self.link, config, self.sleep, lambda: False).start()
+
+    def test_pose_shows_the_tool_the_joints_and_the_lock(self):
+        load = hw.load_config
+        for lock, expected in ((None, '"lock_x_mm": 200.0'), (230.0, "-30.00 mm → 이 상태로는 움직이지 않습니다")):
+            output = io.StringIO()
+            with TemporaryDirectory() as temp:
+                dobot = {**CONFIG["dobot"], **({} if lock is None else {"lock_x_mm": lock})}
+                (Path(temp) / hw.CONFIG_NAME).write_text(json.dumps({**CONFIG, "dobot": dobot}))
+                with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), \
+                     patch.object(hw, "open_serial", lambda port, rate: FakeDobot(self.line)), redirect_stdout(output):
+                    hw.cmd_pose(SimpleNamespace())
+            self.assertIn("TCP  x 200.00  y 0.00  z 10.00 mm", output.getvalue())
+            self.assertIn("관절 J1(베이스 회전) 0.00°", output.getvalue())
+            self.assertIn(expected, output.getvalue())
+
     def test_dobot_lift_checks_every_point_before_moving(self):
         arm = hw.DobotArm(self.link, CONFIG["dobot"], self.sleep, lambda: False)
         arm.start()
