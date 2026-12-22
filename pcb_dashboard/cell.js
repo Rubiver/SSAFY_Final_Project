@@ -98,7 +98,15 @@
   async function poll() {
     let pause = 1000;                                // nothing moves while the line is stopped
     const simulated = document.querySelector("[name=mode]:checked").value === "simulation";
-    $("cell").hidden = !simulated;
+    // Real devices: the D435i picture the line itself received, without the drawings of the virtual cell.
+    $("cell-title").textContent = simulated ? "가상 작업 셀" : "D435i 실시간 영상";
+    $("cell-drawings").hidden = !simulated;
+    if (!simulated) {
+      $("cell-facts").textContent = "초록 선: 찾은 PCB · 파란 띠: 멈추는 범위(roi 가운데)";
+      if (!document.hidden) video();
+      setTimeout(poll, 400);
+      return;
+    }
     if (simulated && !document.hidden) {
       try {
         const response = await fetch("/api/line/scene", {cache: "no-store", signal: AbortSignal.timeout(3000)});

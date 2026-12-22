@@ -28,11 +28,11 @@
   </section>
 
   <section class="panel" id="cell">
-    <div class="panel-heading"><h2>가상 작업 셀</h2><span id="cell-facts" class="unit"></span></div>
+    <div class="panel-heading"><h2 id="cell-title">가상 작업 셀</h2><span id="cell-facts" class="unit"></span></div>
     <div class="cell-grid">
-      <figure><div class="frame"><img id="live" alt="가상 D435i 실시간 영상" hidden><p id="live-empty">시작하면 D435i 영상이 나옵니다.</p></div>
-        <figcaption>D435i 실시간 영상 · 초록 선은 영상에서 찾은 PCB, 노란 선은 정지 위치</figcaption></figure>
-      <div class="cell-drawings">
+      <figure><div class="frame"><img id="live" alt="D435i 실시간 영상" hidden><p id="live-empty">시작하면 D435i 영상이 나옵니다.</p></div>
+        <figcaption>D435i 실시간 영상 · 초록 선은 영상에서 찾은 PCB, 노란·파란 선은 정지 위치</figcaption></figure>
+      <div class="cell-drawings" id="cell-drawings">
         <figure><svg id="cell-top" viewBox="-315 -100 720 520" role="img" aria-label="위에서 본 Dobot, 컨베이어, 카메라"></svg><figcaption>위에서 본 배치 · 노란 영역은 카메라 시야</figcaption></figure>
         <figure><svg id="cell-side" viewBox="-90 -180 520 320" role="img" aria-label="옆에서 본 Dobot 팔"></svg><figcaption>옆에서 본 Dobot 팔</figcaption></figure>
       </div>

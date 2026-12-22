@@ -94,12 +94,14 @@ class LineController:
 
     def hardware_problem(self):
         """Why the real devices cannot start yet, or None."""
-        from pcb_line_devices import load_config
+        from pcb_line_devices import HAND_REMOVAL_KEYS, load_config
         try:
-            load_config(self.root)
+            config = load_config(self.root, optional=HAND_REMOVAL_KEYS)
         except InferenceError as error:
             return str(error)
-        return None if (state_dir(self.root) / "calibration.json").is_file() else "카메라-Dobot 캘리브레이션이 필요합니다."
+        if config["dobot"].get("enabled", True) and not (state_dir(self.root) / "calibration.json").is_file():
+            return "카메라-Dobot 캘리브레이션이 필요합니다."
+        return None
 
     # --- operator commands ---------------------------------------------------------------
 
@@ -292,6 +294,11 @@ class LineController:
         self._save_frame(record, frames[0], message, model)
         with self.guard:
             self.current = record
+        if message["result"] == "NG" and getattr(cell.dobot, "manual", False):
+            self._set("DOBOT", "불량 · 작업자가 보드를 치울 때까지 기다립니다")
+            cell.dobot.remove("불량")
+            record["route"] = "작업자 (불량)"
+            return
         if message["result"] == "NG":
             for attempt in (0, 1):
                 self._set("DOBOT", "불량 · Dobot 흡착 분류" if not attempt else "흡착 재시도")
@@ -308,6 +315,11 @@ class LineController:
                     return
                 retries["pick"] += 1 - attempt
             raise LineHalt("Dobot 흡착을 두 번 실패했습니다. 보드 위치를 확인하세요.")
+        if getattr(cell, "manual_ok", None):
+            self._set("RELEASE", "양품 · 작업자가 보드를 치울 때까지 기다립니다")
+            cell.manual_ok.remove("양품")
+            record["route"] = "작업자 (양품)"
+            return
         self._set("RELEASE", "양품 · 컨베이어 재가동")
         cell.conveyor.release()
         for attempt in (0, 1):
@@ -462,15 +474,27 @@ class LineController:
         return {"layout": layout(), "running": self.running(), "state": cell.scene() if hasattr(cell, "scene") else None}
 
     def live_image(self):
-        """JPEG of the virtual camera's video with the current detection, or None."""
+        """JPEG of the camera's video with the current detection, or None: the virtual camera, or the
+        last frame the real D435i delivered to the line (the page never reads the camera itself)."""
         import io
         from PIL import Image
         cell = self.cell
-        if not hasattr(cell, "scene"):
-            return None
-        frame, found = cell.camera.live()
+        if hasattr(cell, "scene"):
+            frame, found = cell.camera.live()
+            picture = draw_detection(frame, found)
+        else:
+            camera = getattr(cell, "camera", None)
+            frame = getattr(camera, "latest", None)
+            if frame is None:
+                return None
+            from pcb_line_devices import watch_picture
+            board, whole = camera.find_board(frame)
+            picture = watch_picture(frame, board, whole, camera.config["roi"], camera.config.get("belt_axis"))[..., ::-1]
+        image = Image.fromarray(picture)
+        if image.width > 960:
+            image = image.resize((960, round(960 * image.height / image.width)))
         buffer = io.BytesIO()
-        Image.fromarray(draw_detection(frame, found)).save(buffer, "JPEG", quality=80)
+        image.save(buffer, "JPEG", quality=80)
         return buffer.getvalue()
 
     def snapshot(self):
@@ -484,7 +508,7 @@ class LineController:
                 "state": self.state, "message": self.message, "running": self.state in RUNNING,
                 "simulated": getattr(cell, "simulated", True), "hardware_problem": self.hardware_problem(), "run": self.run, "line_time_s": self.clock,
                 "devices": [{"name": d.name, "state": d.state} for d in self._devices()],
-                "calibration": cell.calibration.as_dict() if cell else None,
+                "calibration": cell.calibration.as_dict() if cell and cell.calibration else None,
                 "current": self.current, "cycles": brief, "summary": summarize(self.cycles),
             }
 

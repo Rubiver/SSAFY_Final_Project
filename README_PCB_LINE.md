@@ -258,7 +258,7 @@ ls -l /dev/serial/by-id/
 | `camera.belt_axis` | 화면에서 보드가 좌우로 움직이면 `"x"`, 위아래로 움직이면 `"y"` |
 | `camera.roi` | 벨트 영역 `[x0, y0, x1, y1]`. `watch`에서 `r`로 드래그 선택(`c` 초기화, `s` 저장)하거나 `snapshot --roi 120,190,1880,910 --save`로 바로 적용 가능. 보드는 roi의 가운데에서 멈추므로 진행 방향으로 보드 길이보다 충분히 길게 잡고 끝단 스토퍼는 빼야 함. 빈 값이면 전체 화면 |
 
-팔이나 TurtleBot3 없이 시작하려면 `enabled`를 `false`로 둡니다. 모두 확인한 뒤 `workspace_checked`를 `true`로 바꿉니다.
+팔이나 TurtleBot3 없이 시작하려면 `enabled`를 `false`로 둡니다. `dobot.enabled`를 `false`로 두면 불량 보드를, `conveyor.release_mm`을 비워 두면 양품 보드를 작업자가 손으로 치우고, 카메라가 보드가 사라진 것을 보면 다음 보드를 투입합니다. 컨베이어와 카메라만으로 웹 화면에서 검사 공정을 돌릴 수 있습니다. 모두 확인한 뒤 `workspace_checked`를 `true`로 바꿉니다.
 
 ### 5. 하나씩 확인
 

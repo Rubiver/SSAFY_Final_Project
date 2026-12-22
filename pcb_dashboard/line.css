@@ -61,3 +61,4 @@ th:nth-child(-n+5),td:nth-child(-n+5){text-align:left}
 .cell-target{stroke:#ff3d2e;stroke-width:3.5;fill:none}.cell-floor{stroke:#8c9aa7;stroke-width:2;stroke-dasharray:6 5}
 .cell-label{font-size:19px;fill:var(--ink)}#cell-side .cell-label{font-size:27px}.cell-label.light{fill:#fff}
 @media(max-width:1000px){.cell-grid{grid-template-columns:1fr}}
+.cell-drawings[hidden]{display:none}.cell-grid:has(.cell-drawings[hidden]){grid-template-columns:minmax(0,1fr);max-width:1100px}

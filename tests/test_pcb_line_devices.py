@@ -329,8 +329,10 @@ class FakeCamera(hw.RealSense):
             if line.frames > line.approach:
                 line.on_belt, line.frames, line.offset = line.boards.pop(0), 0, line.start
         if line.on_belt is None:
-            return np.full((1080, 1920, 3), 60, np.uint8)
-        return self.picture(line.on_belt, line.pose)
+            self.latest = np.full((1080, 1920, 3), 60, np.uint8)
+        else:
+            self.latest = self.picture(line.on_belt, line.pose)
+        return self.latest
 
     def picture(self, board, pose):
         return render(Boards().image(board, ""), pose, self.rng)
@@ -1345,6 +1347,40 @@ class HardwareLineTests(TestCase):
     def finish(self):
         self.line.thread.join(40)
         self.assertFalse(self.line.thread.is_alive())
+
+    def test_conveyor_and_camera_alone_with_boards_taken_away_by_hand(self):
+        # Step one on the real cell: no Dobot, no discharge distance, no SO-ARM101 or TurtleBot3.
+        self.config["workspace_checked"] = False
+        self.config["dobot"].update(enabled=False, belt_z_mm=None, travel_z_mm=None)
+        self.config["conveyor"].update(release_mm=None, speed_mm_s=None)
+        self.config["arm"]["enabled"] = self.config["agv"]["enabled"] = False
+        (self.root / ".pcb_lab/line/calibration.json").unlink()        # only the Dobot needs it
+        (self.root / hw.CONFIG_NAME).write_text(json.dumps(self.config))
+        self.assertIsNone(self.line.hardware_problem())
+        stop, pictures = Event(), []
+
+        def operator():
+            while not stop.is_set():
+                if "치울" in self.line.message:
+                    if not pictures:
+                        pictures.append(self.line.live_image())        # what the web page shows meanwhile
+                    self.world.on_belt = None                           # taken away by hand
+                time.sleep(.01)
+        Thread(target=operator, daemon=True).start()
+        self.addCleanup(stop.set)
+        self.start(["NG", "OK"])
+        self.finish()
+        snapshot = self.line.snapshot()
+        self.assertEqual((snapshot["state"], snapshot["message"]), ("IDLE", "모든 사이클을 완료했습니다."))
+        self.assertEqual([c["route"] for c in self.line.cycles], ["작업자 (불량)", "작업자 (양품)"])
+        self.assertEqual([c["result"] for c in self.line.cycles], ["NG", "OK"])
+        self.assertEqual(self.dobot.log, [])                            # the Dobot was never opened
+        self.assertEqual(self.motor.log, ["on", "off", "on", "off"])    # fed twice, never discharged
+        uploads = self.line.inspector.predictions.history()["records"]
+        self.assertEqual([u["verdict"] for u in uploads], ["NG", "OK"])
+        self.assertTrue(pictures and pictures[0].startswith(b"\xff\xd8"))
+        with Image.open(io.BytesIO(pictures[0])) as picture:
+            self.assertEqual(picture.size, (960, 540))
 
     def test_good_and_bad_boards_with_one_failed_pick(self):
         self.world.pick_failures = 1

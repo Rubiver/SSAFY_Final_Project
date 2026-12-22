@@ -128,7 +128,7 @@ def load_config(root=ROOT, motion=True, only=None, optional=()):
     missing = [path for path in _missing({key: config[key] for key in sections}) if path not in optional]
     if missing:
         raise DeviceFault(f"{CONFIG_NAME}에서 아직 측정하지 않은 값: {', '.join(missing)}")
-    if "dobot" in sections:
+    if "dobot" in sections and config["dobot"].get("enabled", True):
         if config.get("workspace_checked") is not True:
             raise DeviceFault(f"좌표와 작업 범위를 실측한 뒤 {CONFIG_NAME}의 workspace_checked를 true로 바꾸세요.")
         dobot = config["dobot"]
@@ -168,6 +168,10 @@ def port_users(port):
         except OSError:
             continue                               # gone, or another user's process
     return sorted(users)
+
+
+# Without these the conveyor does not carry good boards on: the operator takes them away.
+HAND_REMOVAL_KEYS = frozenset({"conveyor.release_mm", "conveyor.speed_mm_s"})
 
 
 def open_serial(port, baudrate):
@@ -221,6 +225,31 @@ class Disabled(Device):
         pass
 
     deliver_if_full = confirm_load
+
+
+class Operator(Device):
+    """Stands in for a station that is switched off: the operator takes the board away by hand,
+    and the camera sees when it is gone. The line then goes on by itself."""
+    name = "작업자 (손으로 치우기)"
+    manual = True
+    last = None
+
+    def __init__(self, wait, camera):
+        super().__init__(wait)
+        self.camera = camera
+        self.ready()
+
+    def ready(self):
+        self.state = "대기"
+
+    def remove(self, label):
+        """Wait until the camera has seen no board for Conveyor.LOST checks in a row."""
+        self.state = f"{label} · 보드를 손으로 치워 주세요"
+        gone = 0
+        while gone < Conveyor.LOST:
+            gone = gone + 1 if not self.camera.board_visible() else 0
+            self.wait(0.05)
+        self.state = "대기"
 
 
 # --- Dobot Magician: arm and suction cup on USB ------------------------------------------
@@ -832,7 +861,7 @@ class RealSense(Device):
     name = "카메라 (D435i)"
     EDGE_MARGIN = 0.01                             # fraction of the frame width
     AUTO_WARMUP_FRAMES = 25
-    calibration = belt = None
+    calibration = belt = latest = None
     trace = False                                  # print every frame the belt stop looks at
 
     def __init__(self, config, wait):
@@ -929,6 +958,7 @@ class RealSense(Device):
             masked = np.full_like(frame, 60)
             masked[y0:y1, x0:x1] = frame[y0:y1, x0:x1]
             frame = masked
+        self.latest = frame                        # what the web page shows; no second reader on the camera
         return frame
 
     def locate(self):
@@ -1339,19 +1369,31 @@ class HardwareCell:
     simulated = False
 
     def __init__(self, root, count, wait, stopping=lambda: False, config=None):
-        self.config = config or load_config(root)
+        """dobot.enabled false: defective boards are taken away by hand. conveyor.release_mm unset:
+        good boards too. The camera sees them go, so the line runs on the conveyor and camera alone."""
+        self.config = config or load_config(root, optional=HAND_REMOVAL_KEYS)
         self.remaining, self.devices = count, []
+        dobot_on = self.config["dobot"].get("enabled", True)
         path = state_dir(root) / "calibration.json"
-        if not path.is_file():
-            raise DeviceFault("카메라-Dobot 캘리브레이션이 없습니다. pcb_line.py calibrate를 먼저 실행하세요.")
-        self.calibration = Calibration.load(path)
+        if dobot_on and not path.is_file():
+            raise DeviceFault("카메라-Dobot 캘리브레이션이 없습니다. pcb_line_devices.py calibrate를 먼저 실행하세요.")
+        self.calibration = Calibration.load(path) if path.is_file() else None
+        self.manual_ok = None
         try:
-            link = open_dobot(self.config["dobot"]["port"])
-            self.dobot = self._add(DobotArm(link, self.config["dobot"], wait, lambda: self.camera.board_visible()))
             self.camera = self._add(RealSense(self.config["camera"], wait))
             self.camera.calibration = self.calibration
+            operator = Operator(wait, self.camera)
+            if dobot_on:
+                link = open_dobot(self.config["dobot"]["port"])
+                self.dobot = self._add(DobotArm(link, self.config["dobot"], wait, lambda: self.camera.board_visible()))
+            else:
+                self.dobot = operator
             self.conveyor = self._add(Conveyor(BeltHub(self.config["conveyor"]), self.camera,
                                                self.config["conveyor"], wait, stopping))
+            if self.config["conveyor"].get("release_mm") is None:
+                self.manual_ok = operator
+            if operator in (self.dobot, self.manual_ok):
+                self._add(operator)
             self.arm = self._add(
                 SoArm(ServoBus(open_serial(self.config["arm"]["port"], 1_000_000)), self.config["arm"], wait,
                       load_taught(root)) if self.config["arm"]["enabled"] else Disabled(wait, SoArm.name))
