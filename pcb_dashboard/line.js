@@ -1,7 +1,7 @@
 "use strict";
 (() => {
   const $ = (id) => document.getElementById(id);
-  const STATES = {IDLE:"대기", PREPARE:"준비 중", FEED:"투입", CAPTURE:"촬영", JUDGE:"판정", DOBOT:"불량 분류", RELEASE:"양품 배출", ARM:"양품 이송", LOAD:"적재 확인", ERROR:"정지 · 확인 필요", ESTOP:"비상정지"};
+  const STATES = {IDLE:"대기", PREPARE:"준비 중", FEED:"투입", CAPTURE:"촬영", JUDGE:"판정", DOBOT:"불량 분류", PALLET:"불량품 반출 대기", RELEASE:"양품 배출", ARM:"양품 이송", LOAD:"적재 확인", ERROR:"정지 · 확인 필요", ESTOP:"비상정지"};
   const RESULT = {OK:"양품", NG:"불량"};
   const mode = () => document.querySelector("[name=mode]:checked").value;
   let selected = null, latest = null, sequence = 0;
@@ -97,7 +97,12 @@
     $("progress").textContent = data.run ? `${data.cycles.length} / ${data.run.total}장 · 모델 ${data.run.model} · 판정 기준 ${data.run.shots}장 평균 ${data.run.conf}` : "";
     document.querySelectorAll(".step").forEach((n) => n.classList.toggle("active", n.dataset.step === data.state));
     const rejected = (c) => /불량|팔레트/.test(c.route || "");
-    $("count-ng").textContent = data.cycles.filter(rejected).length;
+    const pallet = data.pallet || {};
+    $("ng-label").textContent = pallet.enabled ? "팔레트" : "불량함";
+    $("count-ng").textContent = pallet.enabled ? `${pallet.count}/${pallet.capacity}` : data.cycles.filter(rejected).length;
+    $("count-ng").classList.toggle("full", Boolean(pallet.full));
+    $("empty-pallet").hidden = !pallet.enabled;
+    $("empty-pallet").disabled = !pallet.count || data.state === "DOBOT";
     $("count-ok").textContent = data.cycles.filter((c) => c.route && !rejected(c)).length;
     const blocked = data.state === "ERROR" || data.state === "ESTOP";
     const real = mode() === "hardware";
@@ -131,7 +136,7 @@
       {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-    if (ticket === sequence) render(body);
+    if (ticket === sequence && "state" in body && "cycles" in body) render(body);   // /api/pallet/empty answers the pallet only
   }
   async function command(path, payload = {}) {
     $("error").textContent = "";
@@ -150,6 +155,9 @@
   $("estop").addEventListener("click", () => command("/api/line/estop"));
   $("stop").addEventListener("click", () => command("/api/line/stop"));
   $("reset").addEventListener("click", () => command("/api/line/reset"));
+  $("empty-pallet").addEventListener("click", () => {
+    if (confirm("팔레트의 불량 PCB를 모두 치웠나요? 적재 수를 0으로 되돌립니다.")) command("/api/pallet/empty", {}).then(() => call("/api/line").catch(() => {}));
+  });
   $("follow").addEventListener("click", () => {selected = null; render(latest);});
   [...document.querySelectorAll("[name=mode]"), $("area")].forEach((n) => n.addEventListener("change", () => latest && render(latest)));
   document.querySelectorAll("[data-fault]").forEach((b) => b.addEventListener("click", () => command("/api/line/fault", {kind:b.dataset.fault})));

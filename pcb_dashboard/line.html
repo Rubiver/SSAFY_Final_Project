@@ -22,7 +22,7 @@
       <div class="step" data-step="FEED">투입·정지</div>
       <div class="step" data-step="CAPTURE">촬영</div>
       <div class="step" data-step="JUDGE">판정</div>
-      <div class="lane ng"><span>불량</span><div class="step" data-step="DOBOT">Dobot 흡착 분류</div><div class="end">불량함 <b id="count-ng">0</b></div></div>
+      <div class="lane ng"><span>불량</span><div class="step" data-step="DOBOT">Dobot 흡착 분류</div><div class="end"><span id="ng-label">불량함</span> <b id="count-ng">0</b></div></div>
       <div class="lane ok"><span>양품</span><div class="step" data-step="RELEASE">컨베이어 배출</div><div class="step" data-step="ARM">SO-ARM101</div><div class="step" data-step="LOAD">TurtleBot3</div><div class="end">적재 <b id="count-ok">0</b></div></div>
     </div>
   </section>
@@ -60,7 +60,7 @@
           <label>불량 수량<input id="ng" type="number" min="0" max="100" value="10" required></label>
           <label>재생 배속<select id="speed"><option value="1">1배</option><option value="5" selected>5배</option><option value="20">20배</option><option value="1000">최대</option></select></label>
         </div>
-        <div class="buttons"><button id="start" class="primary-button" type="submit">시작</button><button id="stop" type="button">사이클 후 정지</button><button id="reset" type="button">복구</button></div>
+        <div class="buttons"><button id="start" class="primary-button" type="submit">시작</button><button id="stop" type="button">사이클 후 정지</button><button id="reset" type="button">복구</button><button id="empty-pallet" type="button" hidden>팔레트 비움</button></div>
         <p id="error" class="upload-error" role="alert"></p>
         <div id="faults"><h3>예외 넣기</h3>
         <div class="buttons"><button type="button" data-fault="timeout">판정 타임아웃</button><button type="button" data-fault="pick">흡착 실패</button><button type="button" data-fault="grip">파지 실패</button></div></div>

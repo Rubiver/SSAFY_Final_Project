@@ -20,6 +20,7 @@ import sys
 import tempfile
 import uuid
 import socket
+import ipaddress
 from pcb_inference import PredictionService, InferenceError, MAX_REQUEST_BYTES
 from pcb_evaluation_jobs import EvaluationJobs
 from pcb_line import LineController
@@ -167,9 +168,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    # Other computers (e.g. the transport team's SO-ARM) may only read and empty the pallet;
+    # starting the line or an emergency stop stays on the laptop itself.
+    REMOTE_ROUTES = {"/api/pallet", "/api/pallet/empty"}
+
+    def _remote_refused(self, path):
+        try:
+            local = ipaddress.ip_address(self.client_address[0]).is_loopback
+        except ValueError:
+            local = False
+        if local or path in self.REMOTE_ROUTES:
+            return False
+        self.send_error(403, "Only /api/pallet and /api/pallet/empty are served to other computers")
+        return True
+
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path == "/api/health":
+        if self._remote_refused(path):
+            return
+        if path == "/api/pallet":
+            self.respond(json.dumps(self.server.line.pallet(), ensure_ascii=False).encode(),
+                         "application/json; charset=utf-8")
+        elif path == "/api/health":
             payload = {"app": "pcb-chart-dashboard", "project": _project_id(self.root), "api_version": 4}
             self.respond(json.dumps(payload).encode(), "application/json; charset=utf-8")
         elif path == "/api/evaluations":
@@ -221,7 +241,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = urlsplit(self.path).path
-        line_commands = {"/api/line/start": self.server.line.start,
+        if self._remote_refused(route):
+            return
+        line_commands = {"/api/pallet/empty": lambda payload: self.server.line.empty_pallet(),
+                         "/api/line/start": self.server.line.start,
                          "/api/line/stop": lambda payload: self.server.line.stop(),
                          "/api/line/estop": lambda payload: self.server.line.estop(),
                          "/api/line/reset": lambda payload: self.server.line.reset(),
@@ -232,6 +255,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             # Read first: closing with unread data resets the connection and loses the answer.
             length = int(self.headers.get("Content-Length", "0"))
+            if route == "/api/pallet/empty" and length == 0:
+                origin = self.headers.get("Origin")       # another web page may not empty it
+                if origin and origin != "http://" + self.headers.get("Host", ""):
+                    raise InferenceError("같은 대시보드 페이지에서 요청하세요.", 403)
+                self.respond(json.dumps(self.server.line.empty_pallet(), ensure_ascii=False).encode(),
+                             "application/json; charset=utf-8")
+                return
             if not 0 < length <= MAX_REQUEST_BYTES:
                 raise InferenceError("요청이 비어 있거나 이미지 용량이 너무 큽니다.", 413)
             self.connection.settimeout(60)
@@ -296,8 +326,8 @@ class LocalDashboardServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def make_server(port=8765, root=ROOT):
-    server = LocalDashboardServer(("127.0.0.1", port), partial(DashboardHandler, root=root))
+def make_server(port=8765, root=ROOT, host="127.0.0.1"):
+    server = LocalDashboardServer((host, port), partial(DashboardHandler, root=root))
     server.daemon_threads = True
     server.predictions = PredictionService(root)
     server.jobs = EvaluationJobs(server.predictions)
@@ -331,13 +361,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["serve"])
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="0.0.0.0: 다른 컴퓨터가 /api/pallet, /api/pallet/empty 를 쓸 수 있음 (그 밖의 API는 이 노트북에서만)")
     args = parser.parse_args()
-    server = make_server(args.port)
+    server = make_server(args.port, host=args.host)
     # Closing the terminal must stop the robots too, not only Ctrl+C.
     for name in ("SIGTERM", "SIGHUP"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), lambda *_: sys.exit(0))
     print(f"PCB dashboard: http://127.0.0.1:{server.server_port} (Ctrl+C to stop)", flush=True)
+    if args.host != "127.0.0.1":
+        print(f"다른 컴퓨터: http://<이 노트북 IP>:{server.server_port}/api/pallet (GET), /api/pallet/empty (POST)", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

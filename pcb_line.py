@@ -31,7 +31,7 @@ MAX_RECOVERIES = 5         # automatic recoveries in a row, without one board ju
 MAX_BOARDS = 100
 SPEEDS = (1, 5, 20, 1000)
 FAULTS = {"timeout": "판정 타임아웃", "pick": "Dobot 흡착 실패", "grip": "SO-ARM101 파지 실패"}
-RUNNING = {"PREPARE", "FEED", "CAPTURE", "JUDGE", "DOBOT", "RELEASE", "ARM", "LOAD"}
+RUNNING = {"PREPARE", "FEED", "CAPTURE", "JUDGE", "DOBOT", "PALLET", "RELEASE", "ARM", "LOAD"}
 
 
 class EmergencyStop(Exception):
@@ -107,6 +107,64 @@ class LineController:
                 and not (state_dir(self.root) / "calibration.json").is_file()):
             return "카메라-Dobot 캘리브레이션이 필요합니다."
         return None
+
+    # --- defective-board pallet, handed to the transport (SO-ARM) ------------------------
+
+    def _pallet_file(self):
+        return state_dir(self.root) / "pallet.json"
+
+    def pallet(self):
+        """How many defective boards lie on the pallet: what GET /api/pallet answers."""
+        from pcb_line_devices import CONFIG_NAME
+        arm = getattr(self.cell, "dobot", None)
+        if arm is not None and hasattr(arm, "pallet_count"):
+            count, capacity, enabled = arm.pallet_count, arm.pallet_capacity, bool(arm.config.get("pallet_mm"))
+        else:
+            try:
+                dobot = json.loads((self.root / CONFIG_NAME).read_text(encoding="utf-8"))["dobot"]
+            except (OSError, ValueError, KeyError, TypeError):
+                dobot = {}
+            try:
+                count = int(json.loads(self._pallet_file().read_text(encoding="utf-8"))["count"])
+            except (OSError, ValueError, KeyError, TypeError):
+                count = 0
+            capacity, enabled = int(dobot.get("pallet_capacity", 5)), bool(dobot.get("pallet_mm"))
+        try:
+            updated = datetime.fromtimestamp(self._pallet_file().stat().st_mtime).isoformat(timespec="seconds")
+        except OSError:
+            updated = None
+        return {"enabled": enabled, "count": count, "capacity": capacity, "full": enabled and count >= capacity,
+                "waiting": self.state == "PALLET", "line_state": self.state, "updated_at": updated}
+
+    def empty_pallet(self):
+        """The transport took the stack away (POST /api/pallet/empty): count from zero again."""
+        if self.state == "DOBOT":
+            raise InferenceError("Dobot이 불량품을 팔레트로 옮기는 중입니다. full이 true가 된 뒤 비우세요.", 409)
+        before = self.pallet()["count"]
+        arm = getattr(self.cell, "dobot", None)
+        if arm is not None and hasattr(arm, "pallet_count"):
+            arm.pallet_count = 0                   # the waiting line sees it and goes on
+            arm._save_pallet()
+        else:
+            self._pallet_file().parent.mkdir(parents=True, exist_ok=True)
+            self._pallet_file().write_text(json.dumps({"count": 0}), encoding="utf-8")
+        print(f"[팔레트] {datetime.now().isoformat(timespec='seconds')} 비움 ({before}장 반출)", flush=True)
+        return {**self.pallet(), "emptied": before}
+
+    def _await_pallet(self, record):
+        """A full pallet: keep the belt and the Dobot still until the transport empties it."""
+        arm = self.cell.dobot
+        if not getattr(arm, "pallet_full", False):
+            return
+        self._event("팔레트 가득", f"불량 PCB {arm.pallet_count}장이 쌓였습니다.",
+                    "SO-ARM이 팔레트를 비울 때까지 기다립니다", record, label="공정")
+        self._set("PALLET", f"팔레트 {arm.pallet_count}/{arm.pallet_capacity} · 불량품 반출 대기 "
+                            "(반출 후 POST /api/pallet/empty 또는 '팔레트 비움')")
+        while arm.pallet_full:
+            if self.stop_event.is_set():
+                raise OperatorStop()
+            self._wait(0.2)
+        self._event("팔레트 비움", "불량품이 반출되었습니다.", "라인을 이어서 진행합니다", record, label="공정")
 
     # --- operator commands ---------------------------------------------------------------
 
@@ -276,14 +334,14 @@ class LineController:
             if self.estop_event.is_set():
                 raise EmergencyStop()
 
-    def _event(self, kind, message, action, record=None):
+    def _event(self, kind, message, action, record=None, label="자동 복구"):
         """Note what went wrong and what the line does about it: on the page and in events.jsonl."""
         entry = {"time": datetime.now().isoformat(timespec="seconds"), "pcb_id": record and record["pcb_id"],
                  "kind": kind, "message": message, "action": action}
         with self.guard:
             self.events = (self.events + [entry])[-50:]
-            self.message = f"자동 복구 · {kind}: {action}"
-        print(f"[자동 복구] {entry['time']} {entry['pcb_id'] or ''} {kind}: {message} → {action}", flush=True)
+            self.message = f"{label} · {kind}: {action}"
+        print(f"[{label}] {entry['time']} {entry['pcb_id'] or ''} {kind}: {message} → {action}", flush=True)
         try:
             with (self._directory() / "events.jsonl").open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -359,6 +417,8 @@ class LineController:
             record["route"] = "작업자 (불량)"
             return
         if verdict == "NG":
+            if hasattr(cell.dobot, "pallet_full"):
+                self._await_pallet(record)         # started with a full pallet
             for attempt in (0, 1):
                 self._set("DOBOT", "불량 · Dobot 흡착 분류" if not attempt else "흡착 재시도")
                 fixed = getattr(cell.dobot, "fixed_pick", None)
@@ -376,11 +436,7 @@ class LineController:
                     pallet = getattr(cell.dobot, "config", {}).get("pallet_mm")
                     record["route"] = (f"팔레트 {cell.dobot.pallet_count}/{cell.dobot.pallet_capacity}" if pallet
                                        else "불량함")
-                    if getattr(cell.dobot, "pallet_full", False):
-                        # The board is on the stack; the record is kept as it is, with this note.
-                        raise LineHalt(f"팔레트에 불량 PCB {cell.dobot.pallet_count}장이 쌓여 라인을 멈췄습니다. "
-                                       "팔레트를 비운 뒤 복구를 누르세요.")
-                    return
+                    return                         # a full pallet is waited out after the record is kept
                 retries["pick"] += 1 - attempt
             raise LineHalt("Dobot 흡착을 두 번 실패했습니다. 보드 위치를 확인하세요.")
         self._set("RELEASE", "양품 · 컨베이어로 넘김")
@@ -434,7 +490,13 @@ class LineController:
                     record["cycle_s"] = self.clock - began
                     if record["result"] or record["error"] or record["route"]:   # an unjudged board has a route
                         self._save_cycle(record)
-                # The delivery trip is not part of one board's cycle time.
+                # The delivery trip and the pallet change are not part of one board's cycle time.
+                if hasattr(self.cell.dobot, "pallet_full"):
+                    try:
+                        self._await_pallet(record)     # the belt stays still until the transport empties it
+                    except OperatorStop:
+                        final = ("IDLE", "작업자가 정지했습니다. 팔레트를 비운 뒤 다시 시작하세요.")
+                        break
                 self.cell.agv.deliver_if_full()
         except EmergencyStop:
             final = None
@@ -563,6 +625,7 @@ class LineController:
     def snapshot(self):
         with self.guard:
             cell = self.cell
+            pallet = self.pallet()
             brief = [{k: c.get(k) for k in ("number", "pcb_id", "truth", "source", "result", "route", "retries",
                                             "cycle_s", "position_error_mm", "image_url", "original_url", "error", "note")}
                      | {"defects": [d["class_name"] for d in (c["inspection"] or {}).get("defects", [])]}
@@ -573,7 +636,7 @@ class LineController:
                 "devices": [{"name": d.name, "state": d.state} for d in self._devices()],
                 "calibration": cell.calibration.as_dict() if cell and cell.calibration else None,
                 "current": self.current, "cycles": brief, "summary": summarize(self.cycles),
-                "events": list(reversed(self.events[-20:])),
+                "events": list(reversed(self.events[-20:])), "pallet": pallet,
             }
 
 

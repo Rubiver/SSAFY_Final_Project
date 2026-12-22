@@ -3,6 +3,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread, Timer
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -1481,26 +1483,74 @@ class HardwareLineTests(TestCase):
         with Image.open(io.BytesIO(pictures[0])) as picture:
             self.assertEqual(picture.size, (960, 540))
 
-    def test_defective_boards_are_stacked_and_a_full_pallet_stops_the_line(self):
+    def test_a_full_pallet_waits_for_the_transport_to_empty_it_over_http(self):
+        from pcb_dashboard import make_server
         self.config["dobot"].update(reject_bin_mm=[None] * 3, pallet_mm=[60, -200, -24], pallet_thickness_mm=4,
                                     pallet_capacity=2)
         self.config["conveyor"].update(release_mm=None, speed_mm_s=None)     # good boards are carried on
         self.config["arm"]["enabled"] = self.config["agv"]["enabled"] = False
+        server = make_server(0, self.root)
+        server.line = self.line
+        Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}"
+        pallet = lambda: json.load(urlopen(url + "/api/pallet", timeout=5))
+        self.assertEqual(pallet(), {"enabled": False, "count": 0, "capacity": 5, "full": False, "waiting": False,
+                                    "line_state": "IDLE", "updated_at": None})
         self.start(["OK", "NG", "NG", "NG"])
-        self.finish()
-        snapshot = self.line.snapshot()
-        self.assertEqual(snapshot["state"], "ERROR")
-        self.assertIn("팔레트에 불량 PCB 2장이 쌓여 라인을 멈췄습니다", snapshot["message"])
+        self.wait_for(lambda: self.line.state == "PALLET", 40)
+        # What the transport team polls: full, and the line waiting with the belt still.
+        seen = pallet()
+        self.assertEqual({k: seen[k] for k in ("enabled", "count", "capacity", "full", "waiting")},
+                         {"enabled": True, "count": 2, "capacity": 2, "full": True, "waiting": True})
+        self.assertFalse(self.motor.running)
+        self.assertEqual(self.world.boards, ["NG"])                     # the next board was not fed
         self.assertEqual([c["route"] for c in self.line.cycles], ["컨베이어 끝단", "팔레트 1/2", "팔레트 2/2"])
-        # Each board one layer higher: let go 1 mm above the board below.
-        self.assertIn([60, -200, -19], self.dobot.targets)
-        self.assertIn([60, -200, -15], self.dobot.targets)
-        self.assertFalse(self.dobot.suction)
-        self.assertEqual(self.world.boards, ["NG"])                     # the last board was never fed
-        path = self.root / ".pcb_lab/line/pallet.json"
-        self.assertEqual(json.loads(path.read_text())["count"], 2)
-        self.assertEqual(self.line.reset()["state"], "IDLE")            # emptied: counting starts again
-        self.assertEqual(json.loads(path.read_text())["count"], 0)
+        self.assertIn([60, -200, -19], self.dobot.targets)               # one layer higher each:
+        self.assertIn([60, -200, -15], self.dobot.targets)               # 1 mm above the board below
+        self.assertEqual(self.line.snapshot()["pallet"]["count"], 2)
+        time.sleep(0.5)
+        self.assertEqual(self.line.state, "PALLET")                      # it keeps waiting
+        # The SO-ARM took the stack away: an empty POST, then the line goes on by itself.
+        answer = json.load(urlopen(Request(url + "/api/pallet/empty", b"", method="POST"), timeout=5))
+        self.assertEqual((answer["emptied"], answer["count"], answer["full"]), (2, 0, False))
+        self.finish()
+        self.assertEqual(self.line.state, "IDLE")
+        self.assertEqual([c["route"] for c in self.line.cycles][-1], "팔레트 1/2")
+        self.assertEqual(json.loads((self.root / ".pcb_lab/line/pallet.json").read_text())["count"], 1)
+        self.assertEqual([e["kind"] for e in self.line.events], ["팔레트 가득", "팔레트 비움"])
+        self.assertEqual(pallet()["count"], 1)                          # read from the file once idle
+        with self.assertRaises(HTTPError) as refused:                    # another web page may not empty it
+            urlopen(Request(url + "/api/pallet/empty", b"", {"Origin": "http://evil.example"}, method="POST"), timeout=5)
+        self.assertEqual(refused.exception.code, 403)
+
+    def test_stopping_while_the_pallet_waits(self):
+        self.config["dobot"].update(reject_bin_mm=[None] * 3, pallet_mm=[60, -200, -24], pallet_thickness_mm=4,
+                                    pallet_capacity=1)
+        self.config["conveyor"].update(release_mm=None, speed_mm_s=None)
+        self.config["arm"]["enabled"] = self.config["agv"]["enabled"] = False
+        self.start(["NG", "NG"])
+        self.wait_for(lambda: self.line.state == "PALLET", 40)
+        self.line.stop()
+        self.finish()
+        self.assertEqual(self.line.state, "IDLE")
+        self.assertIn("작업자가 정지했습니다", self.line.message)
+        self.assertEqual(self.line.pallet()["count"], 1)                # kept: still full on the next start
+
+    def test_other_computers_reach_only_the_pallet(self):
+        from pcb_dashboard import DashboardHandler
+        handler = DashboardHandler.__new__(DashboardHandler)
+        refusals = []
+        handler.send_error = lambda code, message=None: refusals.append(code)
+        handler.client_address = ("192.168.0.20", 5000)
+        self.assertFalse(handler._remote_refused("/api/pallet"))
+        self.assertFalse(handler._remote_refused("/api/pallet/empty"))
+        self.assertTrue(handler._remote_refused("/api/line/start"))
+        self.assertTrue(handler._remote_refused("/line"))
+        handler.client_address = ("127.0.0.1", 5000)
+        self.assertFalse(handler._remote_refused("/api/line/start"))
+        self.assertEqual(refusals, [403, 403])
 
     def test_a_fixed_pick_needs_no_calibration_or_camera_coordinates(self):
         self.config["dobot"].update(reject_bin_mm=[None] * 3, pick_mm=[230, 5, -20], pallet_mm=[60, -200, -24],
@@ -1559,8 +1609,8 @@ class HardwareLineTests(TestCase):
             self.start(["OK"])
         self.assertEqual(self.dobot.log, [])
 
-    def wait_for(self, condition):
-        limit = time.time() + 15
+    def wait_for(self, condition, seconds=15):
+        limit = time.time() + seconds
         while not condition():
             self.assertLess(time.time(), limit, (self.line.state, self.line.message))
             time.sleep(.005)

@@ -127,6 +127,30 @@ curl.exe -X POST -H "Content-Type: image/jpeg" --data-binary "@HRIPCB/images/tes
 PCB는 벨트보다 색이 뚜렷한 영역으로 찾으므로, 흑백 이미지나 검정·흰색 기판은 찾지 못합니다.
 서버는 이 PC(127.0.0.1)에서만 접속할 수 있습니다. 실제 장비 모드에서만 벨트 상태용 UDP 포트(8770)가 따로 열립니다.
 
+## 불량품 반출 (팔레트 API)
+
+Dobot이 불량 PCB를 팔레트에 쌓고, `dobot.pallet_capacity`(기본 5)장이 되면 라인이 **불량품 반출 대기**(`PALLET`) 상태로 멈춰 기다립니다(벨트·Dobot 정지). 반출 공정(SO-ARM)은 아래 API로 적재 수를 감지하고, 팔레트를 비운 뒤 알려 주면 라인이 스스로 이어서 돕니다. 웹 `/line` 상단에 `팔레트 n/5`가 표시되고, 작업자가 직접 치웠을 때는 **팔레트 비움** 버튼을 씁니다.
+
+| API | 설명 |
+|---|---|
+| `GET /api/pallet` | `{"enabled": true, "count": 5, "capacity": 5, "full": true, "waiting": true, "line_state": "PALLET", "updated_at": "..."}`. `full`이 true면 반출 시작 |
+| `POST /api/pallet/empty` | 팔레트를 비웠다고 알림(본문 없어도 됨). 적재 수가 0이 되고, 기다리던 라인이 이어서 동작. Dobot이 옮기는 중(`DOBOT`)에는 409 |
+
+다른 컴퓨터에서 접속하려면 서버를 `python pcb_dashboard.py serve --host 0.0.0.0`으로 켭니다. 다른 컴퓨터에는 이 두 API만 열리고, 시작·정지·비상정지 같은 나머지 API와 웹 페이지는 노트북에서만 됩니다. 노트북 방화벽에서 `8765/tcp`를 열어야 할 수 있습니다(`sudo ufw allow 8765/tcp`).
+
+반출 쪽 예시 (Python, 표준 라이브러리만):
+
+```python
+import json, time, urllib.request
+LINE = "http://<노트북 IP>:8765"
+while True:
+    pallet = json.load(urllib.request.urlopen(LINE + "/api/pallet", timeout=3))
+    if pallet["full"]:
+        move_so_arm()                                       # 반출 동작 (조원 코드)
+        urllib.request.urlopen(urllib.request.Request(LINE + "/api/pallet/empty", b"", method="POST"), timeout=3)
+    time.sleep(0.5)
+```
+
 ## 자동 복구
 
 실제 장비 라인은 카메라가 순간적으로 틀리는 문제를 스스로 복구하고, 화면의 **자동 복구 기록**과 `runs/line/<실행ID>/events.jsonl`에 남깁니다.
