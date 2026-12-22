@@ -99,7 +99,8 @@ class LineController:
             config = load_config(self.root, optional=HAND_REMOVAL_KEYS)
         except InferenceError as error:
             return str(error)
-        if config["dobot"].get("enabled", True) and not (state_dir(self.root) / "calibration.json").is_file():
+        if (config["dobot"].get("enabled", True) and not config["dobot"].get("pick_mm")
+                and not (state_dir(self.root) / "calibration.json").is_file()):
             return "카메라-Dobot 캘리브레이션이 필요합니다."
         return None
 
@@ -302,9 +303,12 @@ class LineController:
         if message["result"] == "NG":
             for attempt in (0, 1):
                 self._set("DOBOT", "불량 · Dobot 흡착 분류" if not attempt else "흡착 재시도")
+                fixed = getattr(cell.dobot, "fixed_pick", None)
                 try:
-                    # Look again every time: a failed attempt may have pushed the board.
-                    target = cell.camera.locate()
+                    # Look again every time: a failed attempt may have pushed the board. A fixed pick
+                    # position needs no coordinates from the camera.
+                    target = ({"x_mm": fixed[0], "y_mm": fixed[1], "angle_deg": 0.0} if fixed
+                              else cell.camera.locate())
                 except BoardNotFound as error:
                     raise LineHalt("흡착할 보드를 카메라 영상에서 찾지 못했습니다. 벨트 위를 확인하세요.") from error
                 record["target"] = {key: target[key] for key in ("x_mm", "y_mm", "angle_deg")}

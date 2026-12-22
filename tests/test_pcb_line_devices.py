@@ -962,6 +962,26 @@ class DriverTests(TestCase):
                 dobot_ik(*(u + (v - u) * i / 40 for u, v in zip(a, b)))
         self.assertEqual(arm.pallet_count, 1)
 
+    def test_a_fixed_pick_goes_straight_down_from_home_then_up_50_mm(self):
+        # The cell as measured: home, the board centre where the conveyor stops it, the pallet.
+        self.dobot.position = [209.7, 0.0, 100.0]
+        self.dobot.pick_z = -15
+        self.line.on_belt = "NG"
+        config = {**CONFIG["dobot"], "lock_x_mm": 222.0, "belt_z_mm": -11.2, "travel_z_mm": 20.0,
+                  "limits_mm": {"x": [-20, 222], "y": [-240, 100], "z": [-45, 60]}, "pick_mm": [215.5, 8.2, -15.8],
+                  "pallet_mm": [-6.13, -227.07, -42.34], "pallet_thickness_mm": 4, "pallet_capacity": 5}
+        arm = hw.DobotArm(self.link, config, self.sleep, lambda: self.line.on_belt is not None)
+        arm.start()
+        with patch.object(Line, "pose", property(lambda line: (215.5, 8.2, 0))):
+            self.assertTrue(arm.stack(123.0, -45.0))                     # the camera's numbers are not used
+        targets = self.dobot.targets
+        self.assertEqual(targets[0], [215.5, 8.2, -15.8])                # one straight move from home
+        self.assertEqual(targets[1], [215.5, 8.2, 34.2])                 # 50 mm straight up
+        self.assertIn([-6.13, -227.07, -37.34], targets)                 # first layer on the pallet
+        self.assertEqual(targets[-1], [209.7, 0.0, 100.0])               # home before the belt runs
+        self.assertTrue(all(x <= 222.5 for x, _, _ in targets))
+        self.assertEqual(arm.last["target_mm"], [215.5, 8.2])
+
     def test_dobot_lift_checks_every_point_before_moving(self):
         arm = hw.DobotArm(self.link, CONFIG["dobot"], self.sleep, lambda: False)
         arm.start()
@@ -1477,6 +1497,22 @@ class HardwareLineTests(TestCase):
         self.assertEqual(json.loads(path.read_text())["count"], 2)
         self.assertEqual(self.line.reset()["state"], "IDLE")            # emptied: counting starts again
         self.assertEqual(json.loads(path.read_text())["count"], 0)
+
+    def test_a_fixed_pick_needs_no_calibration_or_camera_coordinates(self):
+        self.config["dobot"].update(reject_bin_mm=[None] * 3, pick_mm=[230, 5, -20], pallet_mm=[60, -200, -24],
+                                    pallet_thickness_mm=4, pallet_capacity=5)
+        self.config["conveyor"].update(release_mm=None, speed_mm_s=None)
+        self.config["arm"]["enabled"] = self.config["agv"]["enabled"] = False
+        (self.root / ".pcb_lab/line/calibration.json").unlink()
+        (self.root / hw.CONFIG_NAME).write_text(json.dumps(self.config))
+        self.assertIsNone(self.line.hardware_problem())
+        self.start(["NG", "OK"])
+        self.finish()
+        self.assertEqual(self.line.snapshot()["state"], "IDLE")
+        self.assertEqual([c["route"] for c in self.line.cycles], ["팔레트 1/5", "컨베이어 끝단"])
+        # The emulator starts low (z 10), so it rises first; from home it would go straight down.
+        self.assertEqual(self.dobot.targets[:2], [[200.0, 0.0, 30.0], [230, 5, -20]])
+        self.assertEqual(self.dobot.targets[-1], [200.0, 0.0, 10.0])     # back where it started
 
     def test_good_and_bad_boards_with_one_failed_pick(self):
         self.world.pick_failures = 1

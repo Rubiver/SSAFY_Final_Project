@@ -373,6 +373,10 @@ class DobotArm(Device):
     dobot.rest_mm (optional): where the arm goes after laying a board on the pallet, before the belt
     runs again; without it, where the arm stood when the line started (home).
 
+    dobot.pick_mm (optional, [x, y, z]): the conveyor stops every board at the same place, so pick
+    there and ignore the camera's coordinates: one straight move (MoveL) from home down onto the
+    board, 50 mm straight up, then across. No calibration is needed for it.
+
     dobot.pallet_mm (optional): defective boards are stacked there instead of the reject bin; it is the
     cup tip touching the empty pallet. pallet_thickness_mm per board, pallet_capacity boards at most.
     """
@@ -389,6 +393,7 @@ class DobotArm(Device):
         self.lock_x = config.get("lock_x_mm")
         self.offset = [float(v) for v in (list(config.get("pick_offset_mm") or []) + [0, 0, 0])[:3]]
         self.rest = tuple(config["rest_mm"]) if config.get("rest_mm") else None
+        self.fixed_pick = tuple(float(v) for v in config["pick_mm"]) if config.get("pick_mm") else None
         self.halted = False
         self.last = None
         self.pallet_path = pallet_path
@@ -563,16 +568,20 @@ class DobotArm(Device):
             self._move(x, y, max(travel, top), self.LINEAR_MOVE)
         self.state = "대기"
 
+    def _inside(self, point):
+        """True if a point lies within limits_mm (and the other checks)."""
+        try:
+            self._check(*point)
+            return True
+        except DeviceFault:
+            return False
+
     def _line_ok(self, start, end, steps=40, box=None):
         """True if every point of the straight line passes the limits, the X rule and the joints.
         A line from outside limits_mm (home lies above it) is held to the X rule and the joints only,
         and so is one with box False (the way back to the rest pose)."""
         if box is None:
-            try:
-                self._check(*start)
-                box = True
-            except DeviceFault:
-                box = False
+            box = self._inside(start)
         for i in range(steps + 1):
             try:
                 self._check(*(a + (b - a) * i / steps for a, b in zip(start, end)), box=box)
@@ -621,32 +630,40 @@ class DobotArm(Device):
         thickness = float(self.config.get("pallet_thickness_mm", 4.0))
         if self.pallet_full:
             raise DeviceFault(f"팔레트에 이미 {self.pallet_count}장이 있습니다. 비운 뒤 복구하세요.")
-        seen = (x, y)
-        x, y, belt = self.pick_point(x, y)
-        carry = self.config["belt_z_mm"] + self.CARRY_MM
+        if self.fixed_pick:
+            seen = None                            # the conveyor puts every board here
+            x, y, belt = self.fixed_pick
+            carry = belt + self.CARRY_MM
+        else:
+            seen = (x, y)
+            x, y, belt = self.pick_point(x, y)
+            carry = self.config["belt_z_mm"] + self.CARRY_MM
         place = pallet_z + (self.pallet_count + 1) * thickness + self.RELEASE_GAP_MM
-        for point in ((x, y, travel), (x, y, belt), (x, y, carry), (pallet_x, pallet_y, carry),
+        approach = (x, y, belt) if self.fixed_pick else (x, y, travel)
+        for point in (approach, (x, y, belt), (x, y, carry), (pallet_x, pallet_y, carry),
                       (pallet_x, pallet_y, place)):
             self._check(*point)
         # The whole way is planned and checked before the first motion.
         here = tuple(self.link.pose()[:3])
-        rise = here[2] < travel - self.ARRIVED_MM
+        rise = here[2] < max(travel, belt) - self.ARRIVED_MM
         start = (here[0], here[1], max(travel, carry)) if rise else here
-        to_board = self._route(start, (x, y, travel))
+        to_board = self._route(start, approach)    # fixed pick: straight from home onto the board
+        board_box = self._inside(start)            # moved under the same checks it was planned with
         to_pallet = self._route((x, y, carry), (pallet_x, pallet_y, carry))
         rest = self.rest or here
         self._check(*rest, box=False)
         to_rest = self._route((pallet_x, pallet_y, carry), rest, box=False)
-        self.last = {"target_mm": [x, y], "seen_mm": list(seen), "error_mm": None,
+        self.last = {"target_mm": [x, y], "seen_mm": list(seen) if seen else None, "error_mm": None,
                      "waypoints": len(to_board) + len(to_pallet) - 2}
         if rise:
             self.state = "상승"
             self._move(*start, self.LINEAR_MOVE)
-        self.state = "보드 위로 이동"
+        self.state = "보드로 하강" if self.fixed_pick else "보드 위로 이동"
         for point in to_board:
-            self._move(*point, self.LINEAR_MOVE)
-        self.state = "하강 · 흡착"
-        self._move(x, y, belt, self.LINEAR_MOVE)
+            self._move(*point, self.LINEAR_MOVE, box=board_box)
+        if not self.fixed_pick:
+            self.state = "하강 · 흡착"
+            self._move(x, y, belt, self.LINEAR_MOVE)
         self.last["error_mm"] = math.dist(self.link.pose()[:2], (x, y))
         self.link.suction(True)
         self.wait(self.config["suction_wait_s"])
@@ -1556,7 +1573,7 @@ class HardwareCell:
         self.remaining, self.devices = count, []
         dobot_on = self.config["dobot"].get("enabled", True)
         path = state_dir(root) / "calibration.json"
-        if dobot_on and not path.is_file():
+        if dobot_on and not self.config["dobot"].get("pick_mm") and not path.is_file():
             raise DeviceFault("카메라-Dobot 캘리브레이션이 없습니다. pcb_line_devices.py calibrate를 먼저 실행하세요.")
         self.calibration = Calibration.load(path) if path.is_file() else None
         try:
