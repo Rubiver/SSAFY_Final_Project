@@ -166,7 +166,7 @@ class LineController:
         self._event("팔레트 가득", f"불량 PCB {arm.pallet_count}장이 쌓였습니다.",
                     "SO-ARM이 팔레트를 비울 때까지 기다립니다", record, label="공정")
         self._set("PALLET", f"팔레트 {arm.pallet_count}/{arm.pallet_capacity} · 불량품 반출 대기 "
-                            "(반출 후 POST /api/pallet/empty 또는 '팔레트 비움')")
+                            "(반출 후 /pcb_line/pallet_emptied 토픽, POST /api/pallet/empty 또는 '팔레트 비움')")
         while arm.pallet_full:
             if self.stop_event.is_set():
                 raise OperatorStop()

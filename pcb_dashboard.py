@@ -363,8 +363,18 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="127.0.0.1",
                         help="0.0.0.0: 다른 컴퓨터가 /api/pallet, /api/pallet/empty 를 쓸 수 있음 (그 밖의 API는 이 노트북에서만)")
+    parser.add_argument("--ros", action="store_true",
+                        help="ROS 2 토픽으로 팔레트 상태 발행 (/pcb_line/pallet_*). 먼저 ROS 2를 source 하세요")
     args = parser.parse_args()
     server = make_server(args.port, host=args.host)
+    topics = None
+    if args.ros:
+        from pcb_line_ros import PalletTopics
+        try:
+            topics = PalletTopics(server.line).start()
+        except RuntimeError as error:
+            server.server_close()
+            sys.exit(str(error))
     # Closing the terminal must stop the robots too, not only Ctrl+C.
     for name in ("SIGTERM", "SIGHUP"):
         if hasattr(signal, name):
@@ -378,6 +388,8 @@ def main():
         pass
     finally:
         server.line.shutdown()
+        if topics:
+            topics.close()
         server.server_close()
 
 

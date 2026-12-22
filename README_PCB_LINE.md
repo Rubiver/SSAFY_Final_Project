@@ -152,6 +152,66 @@ while True:
     time.sleep(0.5)
 ```
 
+## 불량품 반출 (ROS 2 토픽)
+
+대시보드 서버를 `--ros`로 켜면 ROS 2 노드 `/pcb_line`이 팔레트 상태를 토픽으로 발행합니다. 메시지는 `std_msgs`만 써서 따로 빌드할 패키지가 없습니다. 이 팀의 `ROS_DOMAIN_ID`는 **33**입니다(TurtleBot3, SO-ARM 노트북과 같게).
+
+| 토픽 | 타입 | 방향 | 내용 |
+|---|---|---|---|
+| `/pcb_line/pallet_count` | `std_msgs/Int32` | 발행 | 적재 수 |
+| `/pcb_line/pallet_full` | `std_msgs/Bool` | 발행 | `pallet_capacity`장이면 true → 반출 시작 |
+| `/pcb_line/pallet_status` | `std_msgs/String` | 발행 | JSON: count, capacity, full, waiting, line_state, updated_at |
+| `/pcb_line/pallet_emptied` | `std_msgs/Empty` | 구독 | 반출이 끝났다는 알림 → 적재 수 0, 기다리던 라인 재개 |
+
+발행 토픽은 QoS를 RELIABLE + TRANSIENT_LOCAL(깊이 1)로 해서, 나중에 켠 노드도 현재 값을 바로 받습니다. 받는 쪽도 같은 QoS(`durability=TRANSIENT_LOCAL`)로 구독해야 이 값을 받습니다. 값이 바뀌면 바로, 바뀌지 않아도 1초마다 다시 발행합니다. Dobot이 보드를 옮기는 중에 받은 `pallet_emptied`는 무시합니다.
+
+```bash
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=33
+source .venv_ubuntu/bin/activate
+python pcb_dashboard.py serve --ros
+```
+
+다른 컴퓨터에서 확인:
+
+```bash
+export ROS_DOMAIN_ID=33
+ros2 topic echo /pcb_line/pallet_full --qos-durability transient_local --qos-reliability reliable
+ros2 topic pub --once /pcb_line/pallet_emptied std_msgs/msg/Empty "{}"
+```
+
+반출 쪽(SO-ARM) 노드 예시:
+
+```python
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+from std_msgs.msg import Bool, Empty
+
+class PalletPickup(Node):
+    def __init__(self):
+        super().__init__("pallet_pickup")
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.done = self.create_publisher(Empty, "/pcb_line/pallet_emptied", 10)
+        self.create_subscription(Bool, "/pcb_line/pallet_full", self.on_full, latched)
+        self.armed = True
+
+    def on_full(self, message):
+        if not message.data:              # 비워진 것을 확인한 뒤에만 다음 반출을 받음
+            self.armed = True
+            return
+        if self.armed:                    # 1초마다 다시 오는 true로 두 번 반출하지 않게
+            self.armed = False
+            move_so_arm()                 # 반출 동작 (조원 코드). 완전히 끝난 뒤에만 아래를 보냄
+            self.done.publish(Empty())
+
+rclpy.init()
+rclpy.spin(PalletPickup())
+```
+
+두 컴퓨터가 같은 네트워크(같은 공유기)에 있어야 하고, 방화벽이 DDS(UDP 멀티캐스트, 7400번대 포트)를 막으면 보이지 않습니다. `ros2 topic list`에 `/pcb_line/...`이 안 보이면 양쪽에서 `sudo ufw disable`로 잠깐 확인해 보세요. 웹 API(`/api/pallet`)도 그대로 쓸 수 있습니다.
+
 ## 자동 복구
 
 실제 장비 라인은 카메라가 순간적으로 틀리는 문제를 스스로 복구하고, 화면의 **자동 복구 기록**과 `runs/line/<실행ID>/events.jsonl`에 남깁니다.

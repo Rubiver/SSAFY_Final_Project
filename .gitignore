@@ -21,6 +21,7 @@
 !/pcb_line_vision.py
 !/pcb_print_sheet.py
 !/pcb_find_source.py
+!/pcb_line_ros.py
 !/pcb_train_improved.json
 !/pcb_training.py
 !/pcb_utils.py
@@ -33,6 +34,7 @@
 !/tests/test_pcb_inference.py
 !/tests/test_pcb_line.py
 !/tests/test_pcb_line_devices.py
+!/tests/test_pcb_line_ros.py
 !/tests/test_pcb_live.py
 /runs/*
 !/runs/pcb/
