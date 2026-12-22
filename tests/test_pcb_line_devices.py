@@ -145,7 +145,8 @@ class FakeDobot(FakeSerial):
         self.index, self.done, self.running = 0, 0, False
         self.suction = self.holding = False
         self.tool = None                            # end effector X offset, unset after power-on
-        self.arc_speed, self.arcs = None, []
+        self.arc_speed, self.arcs, self.targets = None, [], []
+        self.pick_z = -19                           # the cup reaches the board at or below this height
         self.alarm, self.frozen, self.log = b"\0" * 16, False, []
 
     def handle(self, data):
@@ -169,7 +170,7 @@ class FakeDobot(FakeSerial):
         elif command == 62:
             assert ctrl == 1 and params[0] == 1
             self.suction = bool(params[1])
-            if self.suction and self.line.on_belt and self.position[2] <= -19:
+            if self.suction and self.line.on_belt and self.position[2] <= self.pick_z:
                 if self.line.pick_failures:
                     self.line.pick_failures -= 1
                 elif math.dist(self.position[:2], self.line.pose[:2]) < 8:
@@ -194,6 +195,7 @@ class FakeDobot(FakeSerial):
             assert mode in (1, 2)
             self.index += 1
             self.moving_to = target[:3]
+            self.targets.append([round(v, 2) for v in target[:3]])
             reply = struct.pack("<Q", self.index)
         elif command == 240:
             self.running = True
@@ -458,6 +460,22 @@ class DriverTests(TestCase):
         lines = [line for line in output.getvalue().splitlines() if line.startswith("[trace]")]
         self.assertIn("[trace] board_x=None board_y=None 긴변=None whole=False offset=None", lines)
         self.assertRegex(lines[-1], r"\[trace\] board_x=\d+ board_y=\d+ 긴변=\d+ whole=True offset=-?0\.0\d+$")
+
+    def test_a_good_board_is_carried_on_until_out_of_sight_or_the_next_comes_in(self):
+        self.line.boards = ["OK"]
+        belt = self.belt(release_mm=None)
+        belt.feed()
+        self.assertIn(belt.direction, (1, -1))                          # learnt from the board's approach
+        belt.release()                                                  # no distance: by the camera
+        self.assertEqual((self.line.motor.log, self.line.on_belt), (["on", "off"] * 2, None))
+        # The next board coming in from the entry side ends the pass at once; it is fed next.
+        entry = -belt.direction * .25
+        frames = [belt.direction * .05, belt.direction * .2, entry]
+        script = iter(frames)
+        belt.camera.board_offset = lambda: next(script)
+        belt.pass_on()
+        self.assertEqual(list(script), [])                              # it stopped on the third frame
+        self.assertFalse(self.line.motor.running)
 
     def test_fast_board_is_caught_when_it_crosses_the_centre_between_two_frames(self):
         self.line.boards, self.line.start, self.line.step = ["OK"], -60, 35        # -25 mm, then +10 mm
@@ -792,16 +810,30 @@ class DriverTests(TestCase):
         narrow.start()
         with self.assertRaisesRegex(hw.DeviceFault, "±5 mm"):
             narrow.lift(236.0, 5, 50, 0)                                # the setting narrows it again
-        with self.assertRaisesRegex(hw.DeviceFault, "고정되어"):
-            arm.sort(230.6, 5, 0)                                       # the reject bin is at x 60
+        beyond = hw.DobotArm(self.link, {**config, "reject_bin_mm": [240, 0, 10]}, self.sleep, lambda: False)
+        beyond.start()
+        with self.assertRaisesRegex(hw.DeviceFault, "카메라 쪽 X 한계"):
+            beyond.sort(230.6, 5, 0)                                    # a bin past the line, by the camera
         self.assertEqual(len(sent), count)
-        self.dobot.position = [215.0, 0.0, 10.0]
-        with self.assertRaisesRegex(hw.DeviceFault, "고정이라 움직이지 않았습니다.*home"):
+        self.dobot.position = [240.0, 0.0, 10.0]
+        with self.assertRaisesRegex(hw.DeviceFault, "카메라 쪽 X 한계.*넘어 있어 움직이지 않았습니다.*home"):
             hw.DobotArm(self.link, config, self.sleep, lambda: False).start()
+        # On the Dobot's side of the line it may move, and picks on the line itself.
+        self.dobot.position = [150.0, -60.0, 30.0]
+        away = hw.DobotArm(self.link, config, self.sleep, lambda: False)
+        away.start()
+        self.assertEqual(away.lock_x, 230.0)
+        moves.clear()
+        own = away._move
+        away._move = lambda x, y, z, mode: moves.append((x, y, z, mode)) or own(x, y, z, mode)
+        away.lift(232.0, 5, 50, 0)
+        self.assertTrue(all(x <= 230.0 for x, *_ in moves))
+        self.assertEqual({round(x, 3) for x, *_ in moves[1:]}, {230.0})
 
     def test_pose_shows_the_tool_the_joints_and_the_lock(self):
         load = hw.load_config
-        for lock, expected in ((None, '"lock_x_mm": 200.0'), (230.0, "-30.00 mm → 이 상태로는 움직이지 않습니다")):
+        for lock, expected in ((None, '"lock_x_mm": 200.0'), (230.0, "-30.00 mm (한계보다 Dobot 쪽: 움직일 수 있음)"),
+                               (190.0, "+10.00 mm → 카메라 쪽 한계를 넘어 이 상태로는 움직이지 않습니다")):
             output = io.StringIO()
             with TemporaryDirectory() as temp:
                 dobot = {**CONFIG["dobot"], **({} if lock is None else {"lock_x_mm": lock})}
@@ -888,6 +920,28 @@ class DriverTests(TestCase):
         with self.assertRaisesRegex(hw.DeviceFault, "원호로 내려가려면"):
             low.lift(211.1, -13.6, 50, 0, arc=True)
         self.assertEqual((self.dobot.index, len(self.dobot.arcs)), (sent, 1))
+
+    def test_stacking_on_the_real_pallet_goes_round_the_base_and_never_past_the_camera_line(self):
+        # The cell as measured: home on the camera line, pallet at the Dobot's side (base at -91.6 deg).
+        self.dobot.position = [209.7, 0.0, 100.0]
+        self.line.on_belt, self.line.offset = "NG", 0
+        config = {**CONFIG["dobot"], "lock_x_mm": 209.7, "belt_z_mm": -11.2, "travel_z_mm": 20.0,
+                  "limits_mm": {"x": [-20, 214.7], "y": [-240, 100], "z": [-45, 60]},
+                  "pallet_mm": [-6.13, -227.07, -42.34], "pallet_thickness_mm": 4, "pallet_capacity": 5}
+        arm = hw.DobotArm(self.link, config, self.sleep, lambda: self.line.on_belt is not None)
+        arm.start()
+        self.dobot.pick_z = -11                                         # the board top on the real belt
+        with patch.object(Line, "pose", property(lambda line: (209.7, 5, 0))):
+            self.assertTrue(arm.stack(211.0, 5))
+        self.assertGreaterEqual(arm.last["waypoints"], 1)               # 50 mm up, straight would be out of reach
+        self.assertTrue(all(x <= 209.7 + .5 for x, _, _ in self.dobot.targets), self.dobot.targets)
+        self.assertIn([-6.13, -227.07, -37.34], self.dobot.targets)     # first layer: 4 mm board, 1 mm gap
+        from pcb_line_sim import dobot_ik
+        legs = [[209.7, 0.0, 100.0]] + self.dobot.targets
+        for a, b in zip(legs, legs[1:]):                                 # every straight leg is reachable
+            for i in range(41):
+                dobot_ik(*(u + (v - u) * i / 40 for u, v in zip(a, b)))
+        self.assertEqual(arm.pallet_count, 1)
 
     def test_dobot_lift_checks_every_point_before_moving(self):
         arm = hw.DobotArm(self.link, CONFIG["dobot"], self.sleep, lambda: False)
@@ -1350,6 +1404,7 @@ class HardwareLineTests(TestCase):
 
     def test_conveyor_and_camera_alone_with_boards_taken_away_by_hand(self):
         # Step one on the real cell: no Dobot, no discharge distance, no SO-ARM101 or TurtleBot3.
+        # Defective boards are taken away by hand; good ones are carried on until out of sight.
         self.config["workspace_checked"] = False
         self.config["dobot"].update(enabled=False, belt_z_mm=None, travel_z_mm=None)
         self.config["conveyor"].update(release_mm=None, speed_mm_s=None)
@@ -1372,15 +1427,37 @@ class HardwareLineTests(TestCase):
         self.finish()
         snapshot = self.line.snapshot()
         self.assertEqual((snapshot["state"], snapshot["message"]), ("IDLE", "모든 사이클을 완료했습니다."))
-        self.assertEqual([c["route"] for c in self.line.cycles], ["작업자 (불량)", "작업자 (양품)"])
+        self.assertEqual([c["route"] for c in self.line.cycles], ["작업자 (불량)", "컨베이어 끝단"])
         self.assertEqual([c["result"] for c in self.line.cycles], ["NG", "OK"])
         self.assertEqual(self.dobot.log, [])                            # the Dobot was never opened
-        self.assertEqual(self.motor.log, ["on", "off", "on", "off"])    # fed twice, never discharged
+        self.assertEqual(self.motor.log, ["on", "off"] * 3)              # fed twice, the good board carried on
+        self.assertIsNone(self.world.on_belt)
         uploads = self.line.inspector.predictions.history()["records"]
         self.assertEqual([u["verdict"] for u in uploads], ["NG", "OK"])
         self.assertTrue(pictures and pictures[0].startswith(b"\xff\xd8"))
         with Image.open(io.BytesIO(pictures[0])) as picture:
             self.assertEqual(picture.size, (960, 540))
+
+    def test_defective_boards_are_stacked_and_a_full_pallet_stops_the_line(self):
+        self.config["dobot"].update(reject_bin_mm=[None] * 3, pallet_mm=[60, -200, -24], pallet_thickness_mm=4,
+                                    pallet_capacity=2)
+        self.config["conveyor"].update(release_mm=None, speed_mm_s=None)     # good boards are carried on
+        self.config["arm"]["enabled"] = self.config["agv"]["enabled"] = False
+        self.start(["OK", "NG", "NG", "NG"])
+        self.finish()
+        snapshot = self.line.snapshot()
+        self.assertEqual(snapshot["state"], "ERROR")
+        self.assertIn("팔레트에 불량 PCB 2장이 쌓여 라인을 멈췄습니다", snapshot["message"])
+        self.assertEqual([c["route"] for c in self.line.cycles], ["컨베이어 끝단", "팔레트 1/2", "팔레트 2/2"])
+        # Each board one layer higher: let go 1 mm above the board below.
+        self.assertIn([60, -200, -19], self.dobot.targets)
+        self.assertIn([60, -200, -15], self.dobot.targets)
+        self.assertFalse(self.dobot.suction)
+        self.assertEqual(self.world.boards, ["NG"])                     # the last board was never fed
+        path = self.root / ".pcb_lab/line/pallet.json"
+        self.assertEqual(json.loads(path.read_text())["count"], 2)
+        self.assertEqual(self.line.reset()["state"], "IDLE")            # emptied: counting starts again
+        self.assertEqual(json.loads(path.read_text())["count"], 0)
 
     def test_good_and_bad_boards_with_one_failed_pick(self):
         self.world.pick_failures = 1

@@ -311,16 +311,17 @@ class LineController:
                 success = cell.dobot.sort(target["x_mm"], target["y_mm"], target["angle_deg"])
                 record["position_error_mm"] = (cell.dobot.last or {}).get("error_mm")
                 if success:
-                    record["route"] = "불량함"
+                    pallet = getattr(cell.dobot, "config", {}).get("pallet_mm")
+                    record["route"] = (f"팔레트 {cell.dobot.pallet_count}/{cell.dobot.pallet_capacity}" if pallet
+                                       else "불량함")
+                    if getattr(cell.dobot, "pallet_full", False):
+                        # The board is on the stack; the record is kept as it is, with this note.
+                        raise LineHalt(f"팔레트에 불량 PCB {cell.dobot.pallet_count}장이 쌓여 라인을 멈췄습니다. "
+                                       "팔레트를 비운 뒤 복구를 누르세요.")
                     return
                 retries["pick"] += 1 - attempt
             raise LineHalt("Dobot 흡착을 두 번 실패했습니다. 보드 위치를 확인하세요.")
-        if getattr(cell, "manual_ok", None):
-            self._set("RELEASE", "양품 · 작업자가 보드를 치울 때까지 기다립니다")
-            cell.manual_ok.remove("양품")
-            record["route"] = "작업자 (양품)"
-            return
-        self._set("RELEASE", "양품 · 컨베이어 재가동")
+        self._set("RELEASE", "양품 · 컨베이어로 넘김")
         cell.conveyor.release()
         for attempt in (0, 1):
             self._set("ARM", "SO-ARM101 이송" if not attempt else "파지 재시도")

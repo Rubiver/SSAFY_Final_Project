@@ -29,7 +29,7 @@ GOLDEN_STACK = 25                  # photos per board used for the median
 # --- Dobot Magician geometry -------------------------------------------------------------
 
 REAR_ARM, FOREARM, TOOL_OFFSET = 135.0, 147.0, 59.7
-JOINT_LIMITS = ((-90, 90), (0, 85), (-10, 90))
+JOINT_LIMITS = ((-135, 135), (0, 85), (-10, 90))      # the real base turned to -91.6 deg for the pallet
 
 
 def dobot_ik(x, y, z):

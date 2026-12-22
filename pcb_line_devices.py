@@ -125,6 +125,8 @@ def load_config(root=ROOT, motion=True, only=None, optional=()):
     if not motion:
         return config
     sections = only or ("dobot", "conveyor", "camera", "arm", "agv")
+    if config["dobot"].get("pallet_mm"):
+        optional = set(optional) | {f"dobot.reject_bin_mm[{i}]" for i in range(3)}      # the pallet replaces it
     missing = [path for path in _missing({key: config[key] for key in sections}) if path not in optional]
     if missing:
         raise DeviceFault(f"{CONFIG_NAME}에서 아직 측정하지 않은 값: {', '.join(missing)}")
@@ -361,28 +363,54 @@ def open_dobot(port):
 class DobotArm(Device):
     """Dobot Magician over its serial protocol.
 
-    dobot.lock_x_mm (optional) pins the tool to one X: every target must lie on it and every move
-    is a straight line (MOVL). A joint move (MOVJ) bulges X even between two points of the same X,
-    by up to about 8 mm along the belt.
+    dobot.lock_x_mm (optional): the camera stands just beyond this X, so no target lies beyond it and
+    every move is a straight line (MOVL); between points on this side a straight line stays on this
+    side, while a joint move (MOVJ) bulges X by up to about 8 mm. Boards are picked on the line itself.
+
+    dobot.pallet_mm (optional): defective boards are stacked there instead of the reject bin; it is the
+    cup tip touching the empty pallet. pallet_thickness_mm per board, pallet_capacity boards at most.
     """
     name = "Dobot Magician"
     JOINT_MOVE, LINEAR_MOVE = 1, 2
     ARRIVED_MM = 1.5
     LOCK_SLACK_MM = 0.5                            # rounding allowed on a locked X
     LOCK_REACH_MM = 10.0                           # how far off the locked X a board may lie and still be picked
+    CARRY_MM = 50.0                                # a held board crosses this high above the belt
+    RELEASE_GAP_MM = 1.0                           # a board is let go this far above the stack
 
-    def __init__(self, link, config, wait, board_visible):
+    def __init__(self, link, config, wait, board_visible, pallet_path=None):
         super().__init__(wait)
         self.link, self.config, self.board_visible = link, config, board_visible
         self.lock_x = config.get("lock_x_mm")
         self.lock_reach = config.get("lock_reach_mm", self.LOCK_REACH_MM)
         self.halted = False
         self.last = None
+        self.pallet_path = pallet_path
+        self.pallet_count = 0
+        if pallet_path and Path(pallet_path).is_file():
+            try:
+                self.pallet_count = int(json.loads(Path(pallet_path).read_text(encoding="utf-8"))["count"])
+            except (OSError, ValueError, KeyError, TypeError):
+                self.pallet_count = 0
 
-    def _check(self, x, y, z):
-        if self.lock_x is not None and not abs(x - self.lock_x) <= self.LOCK_SLACK_MM:
-            raise DeviceFault(f"X가 {self.lock_x:.1f} mm로 고정되어 있어 x={x:.1f} 목표로 갈 수 없습니다.")
-        for axis, value in zip("xyz", (x, y, z)):
+    @property
+    def pallet_capacity(self):
+        return int(self.config.get("pallet_capacity", 5))
+
+    @property
+    def pallet_full(self):
+        return bool(self.config.get("pallet_mm")) and self.pallet_count >= self.pallet_capacity
+
+    def _save_pallet(self):
+        if self.pallet_path:
+            Path(self.pallet_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(self.pallet_path).write_text(json.dumps({"count": self.pallet_count}), encoding="utf-8")
+
+    def _check(self, x, y, z, box=True):
+        """Joint angles for a target, or DeviceFault. box False skips limits_mm, not the X rule."""
+        if self.lock_x is not None and x > self.lock_x + self.LOCK_SLACK_MM:
+            raise DeviceFault(f"카메라 쪽 X 한계({self.lock_x:.1f} mm)를 넘는 x={x:.1f} 목표로는 갈 수 없습니다.")
+        for axis, value in zip("xyz", (x, y, z) if box else ()):
             low, high = self.config["limits_mm"][axis]
             if not low <= value <= high:
                 raise DeviceFault(f"Dobot 허용 범위를 벗어난 목표입니다: {axis}={value:.1f} (허용 {low}~{high} mm)")
@@ -428,12 +456,12 @@ class DobotArm(Device):
             raise DeviceFault(f"Dobot 알람이 남아 있습니다: {alarms}. 원인을 확인하고 복구한 뒤 시작하세요.")
         if self.lock_x is not None:
             x = self.link.pose()[0]
-            if not abs(x - self.lock_x) <= self.ARRIVED_MM:
-                # Reaching the locked X would itself be a move along X.
-                raise DeviceFault(f"Dobot이 x={x:.1f} mm에 있지만 X는 {self.lock_x:.1f} mm로 고정이라 움직이지 않았습니다. "
+            if x > self.lock_x + self.ARRIVED_MM:
+                raise DeviceFault(f"Dobot이 x={x:.1f} mm로 카메라 쪽 X 한계({self.lock_x:.1f} mm)를 넘어 있어 움직이지 않았습니다. "
                                   "python pcb_line_devices.py home 으로 원점 복귀한 뒤 다시 실행하세요 "
                                   "(원점 복귀 뒤에도 x가 다르면 pose 값으로 dobot.lock_x_mm를 고치세요).")
-            self.lock_x = x                        # the line the tool is on: not even a millimetre along X
+            if abs(x - self.lock_x) <= self.ARRIVED_MM:
+                self.lock_x = x                    # on the line after homing: not even a millimetre along X
         ratio = float(self.config["speed_percent"])
         self.link.call(83, self.link.WRITE, struct.pack("<2f", ratio, ratio))
         # Arcs have their own speed: 2 mm/s per percent (40 mm/s at 20 %), the same in acceleration.
@@ -474,7 +502,8 @@ class DobotArm(Device):
 
     def prepare(self):
         self.start()
-        self._retreat()
+        if not self.config.get("pallet_mm"):
+            self._retreat()                        # the pallet needs no waiting place: the arm stays put
 
     def lift(self, x, y, height_mm=50.0, hold_s=3.0, put_back=True, arc=False):
         """Pick the board at x, y, raise it height_mm straight up, hold it hold_s, then put it back
@@ -485,14 +514,7 @@ class DobotArm(Device):
         """
         belt, travel = self.config["belt_z_mm"], self.config["travel_z_mm"]
         top = belt + height_mm
-        seen_x = x
-        if self.lock_x is not None:
-            # The cup stays on its line; a board slightly off it is still under the cup.
-            if not abs(x - self.lock_x) <= self.lock_reach:
-                raise DeviceFault(f"PCB 중심이 고정 X선({self.lock_x:.1f} mm)에서 {x - self.lock_x:+.1f} mm 떨어져 있습니다. "
-                                  f"±{self.lock_reach:g} mm 안에 오도록 보드를 흡착컵 선 위에 놓으세요 "
-                                  "(범위는 dobot.lock_reach_mm).")
-            x = self.lock_x
+        seen_x, x = x, self._on_line(x)          # the cup stays on its line; a board a little off is still under it
         here = self.link.pose()[:3]
         points = [(x, y, travel), (x, y, belt), (x, y, top)]
         if arc:
@@ -532,8 +554,108 @@ class DobotArm(Device):
             self._move(x, y, max(travel, top), self.LINEAR_MOVE)
         self.state = "대기"
 
+    def _line_ok(self, start, end, steps=40):
+        """True if every point of the straight line passes the limits, the X rule and the joints.
+        A line from outside limits_mm (home lies above it) is held to the X rule and the joints only."""
+        try:
+            self._check(*start)
+            box = True
+        except DeviceFault:
+            box = False
+        for i in range(steps + 1):
+            try:
+                self._check(*(a + (b - a) * i / steps for a, b in zip(start, end)), box=box)
+            except DeviceFault:
+                return False
+        return True
+
+    def _route(self, start, end):
+        """Straight legs from start to end that the arm can follow all the way, as a list of points.
+
+        A straight line between two far points can pass so close to the base that the rear arm would
+        have to lean past its limit halfway (belt to pallet at 50 mm up does). Then go round: one
+        waypoint at the larger of the two radii, between their two directions.
+        """
+        if self._line_ok(start, end):
+            return [end]
+        radius = max(math.hypot(*start[:2]), math.hypot(*end[:2]))
+        first, last = math.atan2(start[1], start[0]), math.atan2(end[1], end[0])
+        for share in (0.5, 0.35, 0.65, 0.2, 0.8):
+            turn = first + (last - first) * share
+            waypoint = (radius * math.cos(turn), radius * math.sin(turn), max(start[2], end[2]))
+            if self._line_ok(start, waypoint) and self._line_ok(waypoint, end):
+                return [waypoint, end]
+        raise DeviceFault(f"({start[0]:.0f}, {start[1]:.0f}, {start[2]:.0f})에서 ({end[0]:.0f}, {end[1]:.0f}, {end[2]:.0f})까지 "
+                          "Dobot이 따라갈 수 있는 경로가 없습니다. 팔레트 위치나 travel_z_mm을 확인하세요.")
+
+    def _on_line(self, x):
+        """The X to pick a board seen at x: the locked line if there is one."""
+        if self.lock_x is None:
+            return x
+        if not abs(x - self.lock_x) <= self.lock_reach:
+            raise DeviceFault(f"PCB 중심이 고정 X선({self.lock_x:.1f} mm)에서 {x - self.lock_x:+.1f} mm 떨어져 있습니다. "
+                              f"±{self.lock_reach:g} mm 안에 오도록 보드를 흡착컵 선 위에 놓으세요 (범위는 dobot.lock_reach_mm).")
+        return self.lock_x
+
+    def stack(self, x, y):
+        """Pick the defective board at x, y and lay it on the pallet stack. False if the pick failed.
+
+        Up from the belt to the carry height, straight across to above the pallet, down to just
+        above the boards already there. The cup has no vacuum sensor: from above the pallet the
+        camera checks that the board left the belt.
+        """
+        belt, travel = self.config["belt_z_mm"], self.config["travel_z_mm"]
+        pallet_x, pallet_y, pallet_z = self.config["pallet_mm"]
+        thickness = float(self.config.get("pallet_thickness_mm", 4.0))
+        if self.pallet_full:
+            raise DeviceFault(f"팔레트에 이미 {self.pallet_count}장이 있습니다. 비운 뒤 복구하세요.")
+        seen_x, x = x, self._on_line(x)
+        carry = belt + self.CARRY_MM
+        place = pallet_z + (self.pallet_count + 1) * thickness + self.RELEASE_GAP_MM
+        for point in ((x, y, travel), (x, y, belt), (x, y, carry), (pallet_x, pallet_y, carry),
+                      (pallet_x, pallet_y, place)):
+            self._check(*point)
+        # The whole way is planned and checked before the first motion.
+        here = tuple(self.link.pose()[:3])
+        rise = here[2] < travel - self.ARRIVED_MM
+        start = (here[0], here[1], max(travel, carry)) if rise else here
+        to_board = self._route(start, (x, y, travel))
+        to_pallet = self._route((x, y, carry), (pallet_x, pallet_y, carry))
+        self.last = {"target_mm": [x, y], "seen_x_mm": seen_x, "error_mm": None,
+                     "waypoints": len(to_board) + len(to_pallet) - 2}
+        if rise:
+            self.state = "상승"
+            self._move(*start, self.LINEAR_MOVE)
+        self.state = "보드 위로 이동"
+        for point in to_board:
+            self._move(*point, self.LINEAR_MOVE)
+        self.state = "하강 · 흡착"
+        self._move(x, y, belt, self.LINEAR_MOVE)
+        self.last["error_mm"] = math.dist(self.link.pose()[:2], (x, y))
+        self.link.suction(True)
+        self.wait(self.config["suction_wait_s"])
+        self._move(x, y, carry, self.LINEAR_MOVE)
+        self.state = "팔레트로 이송"
+        for point in to_pallet:
+            self._move(*point, self.LINEAR_MOVE)
+        if self.board_visible():
+            self.link.suction(False)
+            self.state = "흡착 실패"
+            return False
+        self.state = f"팔레트 {self.pallet_count + 1}번째 층에 내려놓기"
+        self._move(pallet_x, pallet_y, place, self.LINEAR_MOVE)
+        self.link.suction(False)
+        self.wait(self.config["suction_wait_s"])
+        self._move(pallet_x, pallet_y, carry, self.LINEAR_MOVE)
+        self.pallet_count += 1
+        self._save_pallet()
+        self.state = f"팔레트 {self.pallet_count}/{self.pallet_capacity}"
+        return True
+
     def sort(self, x, y, angle):
         """Pick the board at x, y. The cup has no vacuum sensor, so the camera confirms the pick."""
+        if self.config.get("pallet_mm"):
+            return self.stack(x, y)
         belt, travel = self.config["belt_z_mm"], self.config["travel_z_mm"]
         bin_x, bin_y, bin_z = self.config["reject_bin_mm"]
         joints = [self._check(*p) for p in ((x, y, travel), (x, y, belt), (bin_x, bin_y, travel), (bin_x, bin_y, bin_z))]
@@ -568,6 +690,9 @@ class DobotArm(Device):
         self.link.suction(False)
         self.link.clear_alarms()
         self.halted = False
+        if self.pallet_full:
+            self.pallet_count = 0                  # recovering after a full pallet means it was emptied
+            self._save_pallet()
         super().ready()
 
     def close(self):
@@ -761,6 +886,21 @@ class Conveyor(Device):
     def __init__(self, hub, camera, config, wait, stopping=lambda: False):
         super().__init__(wait)
         self.hub, self.camera, self.config, self.stopping = hub, camera, config, stopping
+        self.direction = None                      # sign of a board's offset change while fed, once seen
+
+    def _renew(self, lapses):
+        """Keep the run alive; restart it after a Wi-Fi gap, at most LAPSES times. Returns the count."""
+        try:
+            self.hub.renew()
+        except BeltLapse:
+            # The belt stopped by itself during a Wi-Fi gap. This loop and the camera are alive and
+            # have just looked again, so a new run is a fresh decision; an emergency stop still refuses it.
+            lapses += 1
+            if lapses > self.LAPSES:
+                raise
+            print(f"Wi-Fi가 끊겨 벨트가 멈췄습니다. 카메라를 다시 확인하고 출발합니다 ({lapses}/{self.LAPSES})", flush=True)
+            self.hub.run()
+        return lapses
 
     def prepare(self):
         self.hub.connect(self.wait)
@@ -777,7 +917,7 @@ class Conveyor(Device):
         if offset is None or abs(offset) > self.RESTING:
             limit = time.monotonic() + self.config["feed_timeout_s"]
             self.hub.run()
-            seen, lost, last, lapses = 0, 0, None, 0
+            seen, lost, last, lapses, first = 0, 0, None, 0, None
             while seen < self.CONFIRM:
                 if self.stopping():
                     self.hub.stop()
@@ -796,23 +936,16 @@ class Conveyor(Device):
                         raise DeviceFault("보드가 화면 중앙에서 멈추지 못하고 지나갔습니다. 벨트 속도를 낮추세요.")
                 else:
                     lost = 0
+                    first = offset if first is None else first
                     if last is not None and last * offset < 0:
                         seen = self.CONFIRM        # crossed the centre between two frames
                     else:
                         seen = seen + 1 if abs(offset) <= self.CENTER else 0
                     last = offset
-                try:
-                    self.hub.renew()
-                except BeltLapse:
-                    # The belt stopped by itself during a Wi-Fi gap, before the board reached the stop.
-                    # This loop and the camera are alive and have just looked again, so a new run is a
-                    # fresh decision; an emergency stop still refuses it.
-                    lapses += 1
-                    if lapses > self.LAPSES:
-                        raise
-                    print(f"Wi-Fi가 끊겨 벨트가 멈췄습니다. 카메라를 다시 확인하고 출발합니다 ({lapses}/{self.LAPSES})", flush=True)
-                    self.hub.run()
+                lapses = self._renew(lapses)
             self.hub.stop()
+            if first is not None and last is not None and abs(last - first) > 0.02:
+                self.direction = 1 if last > first else -1
         self.state = "정지 · 카메라 확인"
         self.wait(0.4)
         self.camera.flush()
@@ -820,8 +953,35 @@ class Conveyor(Device):
             # A board cut off by the image edge could hide its defect and pass as good.
             raise DeviceFault("벨트가 멈춘 뒤 보드가 화면을 벗어났습니다. 벨트 속도를 낮추거나 roi를 넓히세요.")
 
+    def pass_on(self):
+        """Carry a good board past the camera without a measured distance: run until the camera no
+        longer sees it, or sees the next board coming in from the side boards arrive from."""
+        self.state = "양품 통과"
+        limit = time.monotonic() + self.config["feed_timeout_s"]
+        self.hub.run()
+        lost, lapses = 0, 0
+        while lost < self.LOST:
+            if time.monotonic() > limit:
+                self.hub.stop()
+                raise DeviceFault(f"{self.config['feed_timeout_s']}초 동안 양품이 카메라 화면을 벗어나지 않았습니다. "
+                                  "벨트 움직임과 roi를 확인하세요.")
+            self.wait(0)
+            offset = self.camera.board_offset()
+            if offset is None:
+                lost += 1
+            elif self.direction and offset * self.direction < -self.RESTING:
+                break                              # the next board, on the way in: it is fed next
+            else:
+                lost = 0
+            lapses = self._renew(lapses)
+        self.hub.stop()
+        self.state = "대기"
+
     def release(self):
-        """Move a good board from the camera to the end stopper. The Pi ends the run on time."""
+        """Move a good board from the camera to the end stopper. The Pi ends the run on time.
+        Without conveyor.release_mm the board is carried on until the camera no longer sees it."""
+        if self.config.get("release_mm") is None:
+            return self.pass_on()
         self.state = "배출 중"
         seconds = self.config["release_mm"] / self.config["speed_mm_s"]
         self.hub.run(seconds)
@@ -1369,8 +1529,8 @@ class HardwareCell:
     simulated = False
 
     def __init__(self, root, count, wait, stopping=lambda: False, config=None):
-        """dobot.enabled false: defective boards are taken away by hand. conveyor.release_mm unset:
-        good boards too. The camera sees them go, so the line runs on the conveyor and camera alone."""
+        """dobot.enabled false: defective boards are taken away by hand, and the camera sees them go.
+        conveyor.release_mm unset: good boards are carried on until the camera no longer sees them."""
         self.config = config or load_config(root, optional=HAND_REMOVAL_KEYS)
         self.remaining, self.devices = count, []
         dobot_on = self.config["dobot"].get("enabled", True)
@@ -1378,22 +1538,17 @@ class HardwareCell:
         if dobot_on and not path.is_file():
             raise DeviceFault("카메라-Dobot 캘리브레이션이 없습니다. pcb_line_devices.py calibrate를 먼저 실행하세요.")
         self.calibration = Calibration.load(path) if path.is_file() else None
-        self.manual_ok = None
         try:
             self.camera = self._add(RealSense(self.config["camera"], wait))
             self.camera.calibration = self.calibration
-            operator = Operator(wait, self.camera)
             if dobot_on:
                 link = open_dobot(self.config["dobot"]["port"])
-                self.dobot = self._add(DobotArm(link, self.config["dobot"], wait, lambda: self.camera.board_visible()))
+                self.dobot = self._add(DobotArm(link, self.config["dobot"], wait, lambda: self.camera.board_visible(),
+                                                pallet_path=state_dir(root) / "pallet.json"))
             else:
-                self.dobot = operator
+                self.dobot = self._add(Operator(wait, self.camera))
             self.conveyor = self._add(Conveyor(BeltHub(self.config["conveyor"]), self.camera,
                                                self.config["conveyor"], wait, stopping))
-            if self.config["conveyor"].get("release_mm") is None:
-                self.manual_ok = operator
-            if operator in (self.dobot, self.manual_ok):
-                self._add(operator)
             self.arm = self._add(
                 SoArm(ServoBus(open_serial(self.config["arm"]["port"], 1_000_000)), self.config["arm"], wait,
                       load_taught(root)) if self.config["arm"]["enabled"] else Disabled(wait, SoArm.name))
@@ -1790,8 +1945,9 @@ def cmd_pose(args):
     if lock is None:
         print(f"X를 고정하려면 pcb_line_devices.json의 dobot에 \"lock_x_mm\": {x:.1f} 를 넣으세요.")
     else:
-        print(f"고정 X {lock:.1f} mm와의 차이 {x - lock:+.2f} mm" + ("" if abs(x - lock) <= DobotArm.ARRIVED_MM else
-              " → 이 상태로는 움직이지 않습니다"))
+        note = ("" if abs(x - lock) <= DobotArm.ARRIVED_MM else
+                " → 카메라 쪽 한계를 넘어 이 상태로는 움직이지 않습니다" if x > lock else " (한계보다 Dobot 쪽: 움직일 수 있음)")
+        print(f"카메라 쪽 X 한계 {lock:.1f} mm와의 차이 {x - lock:+.2f} mm{note}")
 
 
 def cmd_home(args):
