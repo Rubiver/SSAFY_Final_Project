@@ -279,8 +279,14 @@ class Inspector:
             return found
         if not models:
             raise InferenceError("학습 모델이 없습니다. 먼저 PCB 모델을 학습하세요.", 409)
-        # The line samples are HRIPCB boards, so prefer weights trained on that dataset.
-        return next((m for m in models if m["dataset"] == "HRIPCB"), models[0])
+        # The weights chosen for the line (pcb_line.py use-model or tune) come first; then HRIPCB,
+        # which the line samples are drawn from.
+        try:
+            chosen = json.loads((state_dir(self.predictions.root) / "verdict.json").read_text(encoding="utf-8"))["model_sha256"]
+        except (OSError, ValueError, KeyError, TypeError):
+            chosen = None
+        return next((m for m in models if m["sha256"] == chosen), None) or \
+            next((m for m in models if m["dataset"] == "HRIPCB"), models[0])
 
     def inspect(self, frames, *, pcb_id, model=None, conf=None, imgsz=None, calibration=None,
                 lock_timeout=10.0):

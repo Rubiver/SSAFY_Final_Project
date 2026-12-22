@@ -94,7 +94,7 @@
     $("status").dataset.state = data.state;
     $("state").textContent = STATES[data.state];
     $("message").textContent = data.message;
-    $("progress").textContent = data.run ? `${data.cycles.length} / ${data.run.total}장 · 판정 기준 ${data.run.shots}장 평균 ${data.run.conf}` : "";
+    $("progress").textContent = data.run ? `${data.cycles.length} / ${data.run.total}장 · 모델 ${data.run.model} · 판정 기준 ${data.run.shots}장 평균 ${data.run.conf}` : "";
     document.querySelectorAll(".step").forEach((n) => n.classList.toggle("active", n.dataset.step === data.state));
     const rejected = (c) => /불량|팔레트/.test(c.route || "");
     $("count-ng").textContent = data.cycles.filter(rejected).length;

@@ -7,6 +7,7 @@ Run:
   python pcb_line.py tune                      # confirm the OK/NG threshold
   python pcb_line.py e2e --ok 10 --ng 10       # unattended cycles and metrics
   python pcb_line.py calibrate markers.csv     # real camera-to-Dobot transform
+  python pcb_line.py use-model PCB_REAL_FT --conf 0.25   # judge on the line with other weights
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -675,6 +676,45 @@ def calibrate(args):
         print("4점은 항상 오차 0으로 맞으므로, 정확도를 확인하려면 마커를 5점 이상 사용하세요.")
 
 
+def use_model(args):
+    """Judge on the line with given weights and threshold: the line and /inspect use them from now on."""
+    inspector = Inspector(PredictionService(ROOT))
+    models = inspector.predictions.models()
+    if not models:
+        raise SystemExit("학습 모델이 없습니다. .pcb_lab/<데이터셋>/finetune.json 이 가리키는 가중치를 확인하세요.")
+    if not args.model:
+        current = inspector.model()
+        print("사용할 수 있는 모델 (* 지금 라인이 쓰는 모델):")
+        for m in models:
+            print(f" {'*' if m['id'] == current['id'] else ' '} {m['label']:40s} {m['path']}")
+        print("\n예: python pcb_line.py use-model PCB_REAL_FT --conf 0.25")
+        return
+    wanted = args.model.lower()
+    found = [m for m in models if wanted in (m["dataset"].lower(), m["id"], m["sha256"][:8], m["label"].lower())
+             or m["label"].lower().startswith(wanted)]
+    if len(found) != 1:
+        names = ", ".join(m["label"] for m in (found or models))
+        raise SystemExit(f"'{args.model}'에 맞는 모델이 {'여럿' if found else '없'}습니다: {names}")
+    model = found[0]
+    for name in ("conf", "single_conf"):
+        value = getattr(args, name)
+        if value is not None and not 0.01 <= value <= 0.99:
+            raise SystemExit(f"--{name.replace('_', '-')}는 0.01~0.99여야 합니다.")
+    path = state_dir(ROOT) / "verdict.json"
+    if path.is_file():
+        path.replace(path.with_name("verdict.previous.json"))     # the old choice, to go back to
+    path.parent.mkdir(parents=True, exist_ok=True)
+    result = {"model_sha256": model["sha256"], "model": model["label"], "conf": args.conf,
+              "single_conf": args.single_conf if args.single_conf is not None else args.conf,
+              "shots": args.shots, "imgsz": args.imgsz,
+              "rule": f"직접 지정 (pcb_line.py use-model): {args.shots}장 평균 신뢰도가 conf 이상인 결함이 1개라도 있으면 NG",
+              "chosen_at": datetime.now().isoformat(timespec="seconds")}
+    path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"라인 판정 모델: {model['label']} ({model['path']})\n"
+          f"판정 기준: 사진 {args.shots}장 평균 신뢰도 {args.conf} 이상이면 NG (사진 1장 검사 {result['single_conf']}), 입력 {args.imgsz}px\n"
+          f"저장: {path} (이전 설정은 verdict.previous.json). 대시보드 서버를 다시 켜면 적용됩니다.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -690,6 +730,13 @@ def main():
     item = commands.add_parser("calibrate")
     item.add_argument("points")
     item.set_defaults(run=calibrate)
+    item = commands.add_parser("use-model", help="라인이 판정에 쓸 모델과 기준값 지정")
+    item.add_argument("model", nargs="?", help="데이터셋 이름(예: PCB_REAL_FT), 모델 id 또는 가중치 해시 앞 8자리. 없으면 목록")
+    item.add_argument("--conf", type=float, default=0.25, help="사진 여러 장 평균 신뢰도 기준 (기본 0.25)")
+    item.add_argument("--single-conf", type=float, help="사진 1장 검사(/inspect)의 기준. 기본은 --conf와 같음")
+    item.add_argument("--shots", type=int, default=5, choices=range(1, 11), metavar="1-10", help="한 보드에 찍는 장수 (기본 5)")
+    item.add_argument("--imgsz", type=int, default=960, choices=(640, 960, 1280), help="모델 입력 크기 (기본 960)")
+    item.set_defaults(run=use_model)
     args = parser.parse_args()
     args.run(args)
 

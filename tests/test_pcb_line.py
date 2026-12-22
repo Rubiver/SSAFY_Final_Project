@@ -369,6 +369,34 @@ class LineTests(TestCase):
         with self.assertRaises(InferenceError):
             self.start(ok=1)
 
+    def test_use_model_puts_other_weights_and_threshold_on_the_line(self):
+        import io
+        from contextlib import redirect_stdout
+        import pcb_line
+        from pcb_line_vision import Inspector, verdict_settings
+        weights = self.root / "runs/pcb/PCB_REAL_FT/finetune/weights/best.pt"
+        weights.parent.mkdir(parents=True)
+        weights.write_bytes(b"new weights")
+        pointer = self.root / ".pcb_lab/PCB_REAL_FT/finetune.json"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text(json.dumps({"weights": weights.relative_to(self.root).as_posix()}))
+        inspector = Inspector(PredictionService(self.root))
+        self.assertEqual(inspector.model()["dataset"], "HRIPCB")        # before: the HRIPCB weights
+        old = self.root / ".pcb_lab/line/verdict.json"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_text(json.dumps({"model_sha256": "old", "conf": 0.32}))
+        args = SimpleNamespace(model="PCB_REAL_FT", conf=0.25, single_conf=None, shots=5, imgsz=960)
+        with patch.object(pcb_line, "ROOT", self.root), redirect_stdout(io.StringIO()) as output:
+            pcb_line.use_model(args)
+        chosen = inspector.model()
+        self.assertEqual(chosen["dataset"], "PCB_REAL_FT")
+        self.assertEqual(verdict_settings(self.root, chosen),
+                         {"conf": 0.25, "single_conf": 0.25, "shots": 5, "imgsz": 960, "tuned": True})
+        self.assertEqual(json.loads((old.parent / "verdict.previous.json").read_text())["conf"], 0.32)
+        self.assertIn("라인 판정 모델: PCB_REAL_FT · finetune", output.getvalue())
+        with patch.object(pcb_line, "ROOT", self.root), self.assertRaisesRegex(SystemExit, "없습니다"):
+            pcb_line.use_model(SimpleNamespace(model="NOPE", conf=0.25, single_conf=None, shots=5, imgsz=960))
+
     def test_feeding_recovers_from_late_lost_and_passing_boards(self):
         from pcb_line import LineHalt
         from pcb_line_devices import BoardLost, BoardPassed, FeedTimeout
