@@ -21,7 +21,7 @@ import time
 import uuid
 
 from pcb_inference import MAX_IMAGE_BYTES, InferenceError, PredictionService
-from pcb_line_vision import (DEFAULT_SHOTS, RAW_CONF, BoardNotFound, Calibration, Inspector, annotate, draw_detection, fuse, state_dir,
+from pcb_line_vision import (DEFAULT_CONF, DEFAULT_SHOTS, RAW_CONF, BoardNotFound, Calibration, Inspector, annotate, draw_detection, fuse, state_dir,
                              verdict_settings)
 
 ROOT = Path(__file__).resolve().parent
@@ -109,6 +109,13 @@ class LineController:
         return None
 
     # --- defective-board pallet, handed to the transport (SO-ARM) ------------------------
+
+    def _saved_conf(self):
+        """The threshold use-model or tune saved: what the line takes when none is typed."""
+        try:
+            return float(json.loads((state_dir(self.root) / "verdict.json").read_text(encoding="utf-8"))["conf"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return DEFAULT_CONF
 
     def _pallet_file(self):
         return state_dir(self.root) / "pallet.json"
@@ -199,6 +206,13 @@ class LineController:
             if self.state in {"ESTOP", "ERROR"}:
                 raise InferenceError("원인을 확인하고 복구를 누른 뒤 다시 시작하세요.", 409)
             model = self.inspector.model(payload.get("model_id"))
+            settings = verdict_settings(self.root, model)
+            conf = payload.get("conf")
+            if conf is not None:
+                # A threshold typed on the line page holds for this run only; use-model keeps one.
+                if type(conf) not in (int, float) or not 0.05 <= conf <= 0.95:
+                    raise InferenceError("판정 기준 conf는 0.05~0.95 사이 숫자여야 합니다.")
+                settings = {**settings, "conf": round(float(conf), 3), "conf_source": "이번 실행에 직접 입력"}
             seed = int(time.time()) if seed is None else seed
             self.estop_event.clear()
             self.stop_event.clear()
@@ -207,8 +221,7 @@ class LineController:
             self.clock, self.speed = 0.0, speed
             self.run = {"id": f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}", "total": ok + ng,
                         "mode": "hardware" if real else "simulation",
-                        "speed": speed, "seed": seed, "model": model["label"],
-                        **verdict_settings(self.root, model)}
+                        "speed": speed, "seed": seed, "model": model["label"], **settings}
             self._set("PREPARE", "모델과 보드를 준비하는 중입니다.")
             self.thread = Thread(target=self._loop, args=(model, dict(ok=ok, ng=ng, seed=seed)), daemon=True)
             self.started = time.perf_counter()
@@ -325,7 +338,8 @@ class LineController:
             raise FutureTimeout()
         began = time.perf_counter()
         try:
-            return pool.submit(self.inspector.inspect, frames, pcb_id=pcb_id, model=model,
+            typed = self.run["conf"] if self.run.get("conf_source") else None     # typed on the page
+            return pool.submit(self.inspector.inspect, frames, pcb_id=pcb_id, model=model, conf=typed,
                                calibration=self.cell.calibration,
                                lock_timeout=self.judge_timeout).result(self.judge_timeout)
         finally:
@@ -636,7 +650,7 @@ class LineController:
                 "devices": [{"name": d.name, "state": d.state} for d in self._devices()],
                 "calibration": cell.calibration.as_dict() if cell and cell.calibration else None,
                 "current": self.current, "cycles": brief, "summary": summarize(self.cycles),
-                "events": list(reversed(self.events[-20:])), "pallet": pallet,
+                "events": list(reversed(self.events[-20:])), "pallet": pallet, "saved_conf": self._saved_conf(),
             }
 
 

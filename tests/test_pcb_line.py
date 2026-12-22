@@ -397,6 +397,21 @@ class LineTests(TestCase):
         with patch.object(pcb_line, "ROOT", self.root), self.assertRaisesRegex(SystemExit, "없습니다"):
             pcb_line.use_model(SimpleNamespace(model="NOPE", conf=0.25, single_conf=None, shots=5, imgsz=960))
 
+    def test_a_threshold_typed_on_the_page_holds_for_that_run_only(self):
+        self.assertEqual(self.line.snapshot()["saved_conf"], 0.25)
+        for wrong in (0.01, 1.2, "0.3", True):
+            with self.assertRaisesRegex(InferenceError, "0.05~0.95"):
+                self.start(ok=1, conf=wrong)
+        self.start(ok=1, conf=0.4)
+        self.finish()
+        self.assertEqual((self.line.run["conf"], self.line.run["conf_source"]), (0.4, "이번 실행에 직접 입력"))
+        self.assertEqual(self.line.cycles[0]["inspection"]["settings"]["conf"], 0.4)     # judged with it
+        self.start(ok=1)                                                 # nothing typed: the saved value
+        self.finish()
+        self.assertEqual(self.line.run["conf"], 0.25)
+        self.assertNotIn("conf_source", self.line.run)
+        self.assertEqual(self.line.cycles[0]["inspection"]["settings"]["conf"], 0.25)
+
     def test_feeding_recovers_from_late_lost_and_passing_boards(self):
         from pcb_line import LineHalt
         from pcb_line_devices import BoardLost, BoardPassed, FeedTimeout

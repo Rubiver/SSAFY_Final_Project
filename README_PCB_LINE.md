@@ -49,6 +49,7 @@ python3 -m venv .venv
 | `pcb_line.py tune` | Val로 판정 임계값·입력 크기를 정하고 Test로 확인 (CPU에서 10분 이상) |
 | `pcb_line.py calibrate markers.csv` | 실제 카메라–Dobot 변환 행렬 계산·저장 |
 | `pcb_line.py use-model PCB_REAL_FT --conf 0.25` | 라인과 검사 API가 판정에 쓸 모델과 기준값 지정 (이름 없이 실행하면 모델 목록). 이전 설정은 `verdict.previous.json` |
+| `/line` 판정 기준 conf 칸 | 값을 넣으면 그 실행에만 그 값으로 판정 (0.05~0.95). 비우면 `use-model`로 저장한 값. 브라우저가 마지막 입력값을 기억 |
 | `-m unittest discover -s tests` | 전체 테스트 |
 
 ## 장비 배치와 Dobot 흡착 순서

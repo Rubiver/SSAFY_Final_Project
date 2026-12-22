@@ -94,7 +94,7 @@
     $("status").dataset.state = data.state;
     $("state").textContent = STATES[data.state];
     $("message").textContent = data.message;
-    $("progress").textContent = data.run ? `${data.cycles.length} / ${data.run.total}장 · 모델 ${data.run.model} · 판정 기준 ${data.run.shots}장 평균 ${data.run.conf}` : "";
+    $("progress").textContent = data.run ? `${data.cycles.length} / ${data.run.total}장 · 모델 ${data.run.model} · 판정 기준 ${data.run.shots}장 평균 ${data.run.conf}${data.run.conf_source ? " (직접 입력)" : ""}` : "";
     document.querySelectorAll(".step").forEach((n) => n.classList.toggle("active", n.dataset.step === data.state));
     const rejected = (c) => /불량|팔레트/.test(c.route || "");
     const pallet = data.pallet || {};
@@ -111,6 +111,8 @@
     $("faults").hidden = real;
     $("hardware-problem").textContent = data.hardware_problem || "";
     document.querySelectorAll("[name=mode]").forEach((n) => n.disabled = data.running);
+    $("conf").disabled = data.running;
+    $("conf").placeholder = `기본 ${data.saved_conf ?? 0.25}`;
     $("start").disabled = data.running || blocked || real && (Boolean(data.hardware_problem) || !$("area").checked);
     $("stop").disabled = !data.running;
     $("reset").disabled = !blocked;
@@ -142,15 +144,27 @@
     $("error").textContent = "";
     try {await call(path, payload);} catch (error) {$("error").textContent = error.message;}
   }
+  // A threshold typed here holds for the run it starts; the browser remembers the last one.
+  $("conf").value = localStorage.getItem("line-conf") || "";
+  const conf = () => {
+    const raw = $("conf").value.trim();
+    if (!raw) {localStorage.removeItem("line-conf"); return {};}
+    const value = Number(raw);
+    if (!(value >= 0.05 && value <= 0.95)) throw new Error("판정 기준 conf는 0.05~0.95 사이로 입력하세요.");
+    localStorage.setItem("line-conf", raw);
+    return {conf: value};
+  };
   $("controls").addEventListener("submit", (event) => {
     event.preventDefault();
+    let threshold;
+    try {threshold = conf();} catch (error) {$("error").textContent = error.message; return;}
     if (mode() === "hardware") {
-      const payload = {mode:"hardware", count:Number($("count").value), area_clear:$("area").checked};
+      const payload = {mode:"hardware", count:Number($("count").value), area_clear:$("area").checked, ...threshold};
       $("area").checked = false;      // ask again before every run
       command("/api/line/start", payload);
       return;
     }
-    command("/api/line/start", {ok:Number($("ok").value), ng:Number($("ng").value), speed:Number($("speed").value)});
+    command("/api/line/start", {ok:Number($("ok").value), ng:Number($("ng").value), speed:Number($("speed").value), ...threshold});
   });
   $("estop").addEventListener("click", () => command("/api/line/estop"));
   $("stop").addEventListener("click", () => command("/api/line/stop"));

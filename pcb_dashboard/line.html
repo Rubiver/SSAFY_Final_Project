@@ -60,6 +60,8 @@
           <label>불량 수량<input id="ng" type="number" min="0" max="100" value="10" required></label>
           <label>재생 배속<select id="speed"><option value="1">1배</option><option value="5" selected>5배</option><option value="20">20배</option><option value="1000">최대</option></select></label>
         </div>
+        <div class="fields"><label>판정 기준 conf<input id="conf" type="number" min="0.05" max="0.95" step="0.01" inputmode="decimal"></label></div>
+        <p class="hint" id="conf-hint">비워 두면 기본값(use-model로 저장한 값)을 씁니다. 높이면 오탐(양품→불량)이 줄고, 낮추면 미탐(불량→양품)이 줄어듭니다.</p>
         <div class="buttons"><button id="start" class="primary-button" type="submit">시작</button><button id="stop" type="button">사이클 후 정지</button><button id="reset" type="button">복구</button><button id="empty-pallet" type="button" hidden>팔레트 비움</button></div>
         <p id="error" class="upload-error" role="alert"></p>
         <div id="faults"><h3>예외 넣기</h3>
