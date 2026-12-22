@@ -22,6 +22,8 @@
 !/pcb_print_sheet.py
 !/pcb_find_source.py
 !/pcb_line_ros.py
+!/pcb_real_finetune.py
+!/colab_yolo_upgrade.ipynb
 !/pcb_train_improved.json
 !/pcb_training.py
 !/pcb_utils.py
@@ -36,6 +38,7 @@
 !/tests/test_pcb_line_devices.py
 !/tests/test_pcb_line_ros.py
 !/tests/test_pcb_live.py
+!/tests/test_pcb_real_finetune.py
 /runs/*
 !/runs/pcb/
 /runs/pcb/*
