@@ -282,11 +282,16 @@ class Inspector:
         # The weights chosen for the line (pcb_line.py use-model or tune) come first; then HRIPCB,
         # which the line samples are drawn from.
         try:
-            chosen = json.loads((state_dir(self.predictions.root) / "verdict.json").read_text(encoding="utf-8"))["model_sha256"]
-        except (OSError, ValueError, KeyError, TypeError):
-            chosen = None
-        return next((m for m in models if m["sha256"] == chosen), None) or \
-            next((m for m in models if m["dataset"] == "HRIPCB"), models[0])
+            saved = json.loads((state_dir(self.predictions.root) / "verdict.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            saved = {}
+        saved = saved if isinstance(saved, dict) else {}
+        # Retraining a dataset changes its weights' hash: keep to the chosen dataset's newest weights
+        # rather than falling back to another dataset unnoticed.
+        return (next((m for m in models if m["sha256"] == saved.get("model_sha256")), None)
+                or next((m for m in models if saved.get("dataset") and m["dataset"] == saved["dataset"]
+                         and m["stage"] == saved.get("stage", m["stage"])), None)
+                or next((m for m in models if m["dataset"] == "HRIPCB"), models[0]))
 
     def inspect(self, frames, *, pcb_id, model=None, conf=None, imgsz=None, calibration=None,
                 lock_timeout=10.0):

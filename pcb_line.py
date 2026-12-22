@@ -781,7 +781,8 @@ def use_model(args):
     if path.is_file():
         path.replace(path.with_name("verdict.previous.json"))     # the old choice, to go back to
     path.parent.mkdir(parents=True, exist_ok=True)
-    result = {"model_sha256": model["sha256"], "model": model["label"], "conf": args.conf,
+    result = {"model_sha256": model["sha256"], "model": model["label"], "dataset": model["dataset"],
+              "stage": model["stage"], "conf": args.conf,
               "single_conf": args.single_conf if args.single_conf is not None else args.conf,
               "shots": args.shots, "imgsz": args.imgsz,
               "rule": f"직접 지정 (pcb_line.py use-model): {args.shots}장 평균 신뢰도가 conf 이상인 결함이 1개라도 있으면 NG",
@@ -789,7 +790,9 @@ def use_model(args):
     path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"라인 판정 모델: {model['label']} ({model['path']})\n"
           f"판정 기준: 사진 {args.shots}장 평균 신뢰도 {args.conf} 이상이면 NG (사진 1장 검사 {result['single_conf']}), 입력 {args.imgsz}px\n"
-          f"저장: {path} (이전 설정은 verdict.previous.json). 대시보드 서버를 다시 켜면 적용됩니다.")
+          f"저장: {path} (이전 설정은 verdict.previous.json). 서버를 다시 켜지 않아도 다음 판정부터 적용됩니다.\n"
+          f"{model['dataset']}을 다시 학습하면 새 가중치를 따라가지만, 판정 기준은 기본값(0.25)으로 돌아가니 "
+          f"그때 이 명령을 다시 실행하세요.")
 
 
 def main():

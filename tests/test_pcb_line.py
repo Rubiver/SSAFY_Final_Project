@@ -394,6 +394,13 @@ class LineTests(TestCase):
                          {"conf": 0.25, "single_conf": 0.25, "shots": 5, "imgsz": 960, "tuned": True})
         self.assertEqual(json.loads((old.parent / "verdict.previous.json").read_text())["conf"], 0.32)
         self.assertIn("라인 판정 모델: PCB_REAL_FT · finetune", output.getvalue())
+        # Retrained: a new hash. The line keeps to PCB_REAL_FT (its newest weights), not HRIPCB,
+        # and the threshold chosen for the old weights no longer holds.
+        weights.write_bytes(b"retrained weights, another size")
+        retrained = inspector.model()
+        self.assertEqual(retrained["dataset"], "PCB_REAL_FT")
+        self.assertNotEqual(retrained["sha256"], chosen["sha256"])
+        self.assertEqual(verdict_settings(self.root, retrained)["tuned"], False)
         with patch.object(pcb_line, "ROOT", self.root), self.assertRaisesRegex(SystemExit, "없습니다"):
             pcb_line.use_model(SimpleNamespace(model="NOPE", conf=0.25, single_conf=None, shots=5, imgsz=960))
 
