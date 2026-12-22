@@ -785,9 +785,8 @@ class DriverTests(TestCase):
         self.assertEqual(moves[-1], (230, 5, 30, line))
         self.assertFalse(self.dobot.suction or self.dobot.holding)
 
-    def test_locked_x_never_moves_along_x(self):
-        self.dobot.position = [230.6, 0.0, 10.0]                        # where homing left it
-        self.line.on_belt = "NG"                                        # lies at x 230, y 5
+    def test_the_camera_side_limit_is_never_crossed(self):
+        self.dobot.position = [230.6, 0.0, 10.0]                        # where homing left it, by the camera
         config = {**CONFIG["dobot"], "lock_x_mm": 230.0}
         arm = hw.DobotArm(self.link, config, self.sleep, lambda: False)
         moves, original = [], arm._move
@@ -796,39 +795,58 @@ class DriverTests(TestCase):
         queue = self.link.queue
         self.link.queue = lambda command, params: sent.append(struct.unpack("<B4f", params)) or queue(command, params)
         arm.start()
-        arm.lift(233.0, 5, 50, 0)                                       # the camera saw it 3 mm further out
+        self.assertAlmostEqual(arm.lock_x, 230.6, places=3)             # the limit is where it stood after homing
+        arm.lift(226.0, 5, 50, 0)                                       # picks where the camera saw the board
         self.assertTrue(moves)
-        self.assertEqual({round(x, 3) for x, *_ in moves}, {230.6})     # the X it stood on, never another
+        self.assertTrue(all(x <= 230.6 + 1e-3 for x, *_ in moves))     # 230.6000061: the float the robot sends
+        self.assertEqual({round(x, 3) for x, *_ in moves[1:]}, {226.0})
         self.assertEqual({mode for mode, *_ in sent}, {hw.DobotArm.LINEAR_MOVE})    # no joint moves at all
-        self.assertAlmostEqual(arm.last["seen_x_mm"], 233.0)
-        arm.lift(240.0, 5, 50, 0)                                       # 9.4 mm off: within the 10 mm reach
-        # A board too far off the line, a bin elsewhere, or a robot not on the line: no motion at all.
+        self.assertEqual(arm.last["seen_mm"], [226.0, 5])
+        # A board past the limit, a bin by the camera, or a robot already past it: no motion at all.
         count = len(sent)
-        with self.assertRaisesRegex(hw.DeviceFault, "고정 X선"):
-            arm.lift(241.0, 5, 50, 0)                                   # 10.4 mm off
-        narrow = hw.DobotArm(self.link, {**config, "lock_reach_mm": 5.0}, self.sleep, lambda: False)
-        narrow.start()
-        with self.assertRaisesRegex(hw.DeviceFault, "±5 mm"):
-            narrow.lift(236.0, 5, 50, 0)                                # the setting narrows it again
+        with self.assertRaisesRegex(hw.DeviceFault, "카메라 쪽 한계 lock_x_mm"):
+            arm.lift(233.0, 5, 50, 0)
         beyond = hw.DobotArm(self.link, {**config, "reject_bin_mm": [240, 0, 10]}, self.sleep, lambda: False)
         beyond.start()
         with self.assertRaisesRegex(hw.DeviceFault, "카메라 쪽 X 한계"):
-            beyond.sort(230.6, 5, 0)                                    # a bin past the line, by the camera
+            beyond.sort(226.0, 5, 0)
         self.assertEqual(len(sent), count)
         self.dobot.position = [240.0, 0.0, 10.0]
         with self.assertRaisesRegex(hw.DeviceFault, "카메라 쪽 X 한계.*넘어 있어 움직이지 않았습니다.*home"):
             hw.DobotArm(self.link, config, self.sleep, lambda: False).start()
-        # On the Dobot's side of the line it may move, and picks on the line itself.
-        self.dobot.position = [150.0, -60.0, 30.0]
-        away = hw.DobotArm(self.link, config, self.sleep, lambda: False)
-        away.start()
-        self.assertEqual(away.lock_x, 230.0)
-        moves.clear()
-        own = away._move
-        away._move = lambda x, y, z, mode: moves.append((x, y, z, mode)) or own(x, y, z, mode)
-        away.lift(232.0, 5, 50, 0)
-        self.assertTrue(all(x <= 230.0 for x, *_ in moves))
-        self.assertEqual({round(x, 3) for x, *_ in moves[1:]}, {230.0})
+
+    def test_pick_offset_command_measures_and_saves_the_correction(self):
+        self.line.on_belt = "OK"                                        # resting at x 230, y 5
+        fake = FakeDobot(self.line)
+        fake.position = [244.8, 28.6, -21.4]                            # the cup held on the board by hand
+        camera = lambda config, wait: setattr(device := FakeCamera(config, self.sleep), "line", self.line) or device
+        output, load = io.StringIO(), hw.load_config
+        with TemporaryDirectory() as temp:
+            (Path(temp) / hw.CONFIG_NAME).write_text(json.dumps(CONFIG))
+            simulated_calibration(np.random.default_rng(1)).save(Path(temp) / ".pcb_lab/line/calibration.json")
+            with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), patch.object(hw, "ROOT", Path(temp)), \
+                 patch.object(hw, "RealSense", camera), patch.object(hw, "open_serial", lambda port, rate: fake), \
+                 patch("builtins.input", side_effect=["", "", "yes"]), redirect_stdout(output):
+                hw.cmd_pick_offset(SimpleNamespace())
+            saved = json.loads((Path(temp) / hw.CONFIG_NAME).read_text())["dobot"]["pick_offset_mm"]
+        dx, dy, dz = saved
+        self.assertAlmostEqual(dx, 244.8 - 230, delta=2)                # against where the camera put the board
+        self.assertAlmostEqual(dy, 28.6 - 5, delta=2)
+        self.assertAlmostEqual(dz, -21.4 - CONFIG["dobot"]["belt_z_mm"], places=1)
+        self.assertIn("저장했습니다", output.getvalue())
+
+    def test_the_pick_offset_moves_every_pick_by_the_same_amount(self):
+        # Measured on the real cell: the cup came down at (203.7, -12.8), the board centre was (218.5, 10.9).
+        self.dobot.position = [209.7, 0.0, 30.0]
+        config = {**CONFIG["dobot"], "lock_x_mm": 225.0, "pick_offset_mm": [14.8, 23.6, -1.4],
+                  "limits_mm": {"x": [40, 260], "y": [-250, 60], "z": [-25, 60]}}
+        arm = hw.DobotArm(self.link, config, self.sleep, lambda: False)
+        arm.start()
+        self.assertEqual(arm.pick_point(203.7, -12.8), (218.5, 10.8, -21.4))
+        arm.lift(203.7, -12.8, 30, 0)
+        self.assertIn([218.5, 10.8, -21.4], self.dobot.targets)
+        with self.assertRaisesRegex(hw.DeviceFault, r"x=225\.8 mm\(카메라 211\.0 \+ 보정 \+14\.8\)"):
+            arm.pick_point(211.0, 0)
 
     def test_pose_shows_the_tool_the_joints_and_the_lock(self):
         load = hw.load_config
@@ -900,11 +918,11 @@ class DriverTests(TestCase):
         arm = hw.DobotArm(self.link, config, self.sleep, lambda: False)
         arm.start()
         self.assertEqual(self.dobot.arc_speed, (40.0, 40.0, 40.0, 40.0))   # 2 mm/s per percent at 20 %
-        arm.lift(211.1, -13.6, 50, 0, arc=True)
+        arm.lift(208.0, -13.6, 50, 0, arc=True)
         (start, through, end), = self.dobot.arcs
         radius = 20.0 + 11.2
         for point in (start, through, end):
-            self.assertAlmostEqual(point[0], 209.7, places=3)           # the arc never leaves the locked X
+            self.assertAlmostEqual(point[0], 208.0, places=3)           # the whole arc on the board's X
         self.assertAlmostEqual(start[1], -13.6 + radius, places=3)      # beside the board, on the home side
         self.assertAlmostEqual(start[2], 20.0, places=3)                # at travel height
         self.assertAlmostEqual(end[1], -13.6, places=3)
@@ -918,7 +936,7 @@ class DriverTests(TestCase):
         low.start()
         sent = self.dobot.index
         with self.assertRaisesRegex(hw.DeviceFault, "원호로 내려가려면"):
-            low.lift(211.1, -13.6, 50, 0, arc=True)
+            low.lift(208.0, -13.6, 50, 0, arc=True)
         self.assertEqual((self.dobot.index, len(self.dobot.arcs)), (sent, 1))
 
     def test_stacking_on_the_real_pallet_goes_round_the_base_and_never_past_the_camera_line(self):
@@ -931,8 +949,9 @@ class DriverTests(TestCase):
         arm = hw.DobotArm(self.link, config, self.sleep, lambda: self.line.on_belt is not None)
         arm.start()
         self.dobot.pick_z = -11                                         # the board top on the real belt
-        with patch.object(Line, "pose", property(lambda line: (209.7, 5, 0))):
-            self.assertTrue(arm.stack(211.0, 5))
+        with patch.object(Line, "pose", property(lambda line: (208.0, 5, 0))):
+            self.assertTrue(arm.stack(208.0, 5))
+        self.assertEqual(self.dobot.targets[-1], [209.7, 0.0, 100.0])  # back home before the belt runs
         self.assertGreaterEqual(arm.last["waypoints"], 1)               # 50 mm up, straight would be out of reach
         self.assertTrue(all(x <= 209.7 + .5 for x, _, _ in self.dobot.targets), self.dobot.targets)
         self.assertIn([-6.13, -227.07, -37.34], self.dobot.targets)     # first layer: 4 mm board, 1 mm gap
@@ -1010,7 +1029,7 @@ class DriverTests(TestCase):
         self.assertEqual(len(loaded.pairs), 5)                             # the markers are kept
         found, text = hw.robot_view(frame, loaded, lock_x=209.6)
         self.assertAlmostEqual(found["x_mm"], 230, delta=2)
-        self.assertRegex(text, r"Dobot x 2\d\d\.\d  y [-\d.]+ mm  \(locked x 209\.6: \+2\d\.\d mm, pick within \+-10\)")
+        self.assertRegex(text, r"Dobot x 2\d\d\.\d  y [-\d.]+ mm  camera-side limit x 209\.6: PAST IT")
         board, whole = FakeCamera(CONFIG["camera"], self.sleep).find_board(frame)
         plain = hw.watch_picture(frame, board, whole, [], "x")
         drawn = hw.watch_picture(frame, board, whole, [], "x", robot=(found, text), calibration=loaded)
