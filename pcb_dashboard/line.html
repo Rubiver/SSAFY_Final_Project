@@ -64,6 +64,7 @@
         <p class="hint" id="conf-hint">비워 두면 기본값(use-model로 저장한 값)을 씁니다. 높이면 오탐(양품→불량)이 줄고, 낮추면 미탐(불량→양품)이 줄어듭니다.</p>
         <div class="buttons"><button id="start" class="primary-button" type="submit">시작</button><button id="stop" type="button">사이클 후 정지</button><button id="reset" type="button">복구</button><button id="empty-pallet" type="button" hidden>팔레트 비움</button></div>
         <p id="error" class="upload-error" role="alert"></p>
+        <p id="render-error" class="upload-error"></p>
         <div id="faults"><h3>예외 넣기</h3>
         <div class="buttons"><button type="button" data-fault="timeout">판정 타임아웃</button><button type="button" data-fault="pick">흡착 실패</button><button type="button" data-fault="grip">파지 실패</button></div></div>
       </form>

@@ -42,8 +42,9 @@
     const facts = [["검출 결함", tally(defects) || "없음"]];
     if (inspection) facts.push(
       ["중심 (px)", inspection.center_px.map((v) => v.toFixed(0)).join(", ")],
-      live.target ? ["흡착 좌표 (실시간 영상, mm)", `${live.target.x_mm.toFixed(1)}, ${live.target.y_mm.toFixed(1)}`] :
-        ["Dobot 좌표 (mm)", `${inspection.robot.x_mm.toFixed(1)}, ${inspection.robot.y_mm.toFixed(1)}`],
+      live.target ? ["흡착 좌표 (mm)", `${live.target.x_mm.toFixed(1)}, ${live.target.y_mm.toFixed(1)}`] :
+        // A good board is not picked, and without a calibration it has no robot coordinates.
+        ["Dobot 좌표 (mm)", inspection.robot ? `${inspection.robot.x_mm.toFixed(1)}, ${inspection.robot.y_mm.toFixed(1)}` : "없음 (캘리브레이션 없음)"],
       ["회전각", `${inspection.angle_deg.toFixed(1)}°`],
       ["판정 시간", `${inspection.timing_ms.total.toFixed(0)} ms`]);
     $("facts").replaceChildren(...facts.map(([k, v]) => {const d = el("div"); d.append(el("dt", k), el("dd", v)); return d;}));
@@ -128,7 +129,13 @@
       item.append(el("span", `${e.time.slice(11)} ${e.pcb_id || ""} · ${e.kind}`), el("span", e.action, /미판정|지나감/.test(e.kind) ? "fault" : ""));
       return item;
     }) : [el("li", "자동 복구한 문제가 없습니다.")]));
-    renderFrame(data); renderMetrics(data.summary); renderCycles(data);
+    // One part failing to draw must not blank the others or look like a lost connection.
+    const failed = [];
+    for (const [name, part] of [["검사 프레임", () => renderFrame(data)], ["지표", () => renderMetrics(data.summary)],
+                                ["사이클 기록", () => renderCycles(data)]]) {
+      try {part();} catch (error) {console.error(error); failed.push(`${name}: ${error.message}`);}
+    }
+    $("render-error").textContent = failed.length ? `화면 표시 오류 (서버 로그가 아닌 브라우저 문제): ${failed.join(" · ")}` : "";
   }
 
   // Responses can arrive out of order; only the newest request may update the screen.
