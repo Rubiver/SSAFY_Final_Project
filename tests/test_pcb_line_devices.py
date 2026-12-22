@@ -145,6 +145,7 @@ class FakeDobot(FakeSerial):
         self.index, self.done, self.running = 0, 0, False
         self.suction = self.holding = False
         self.tool = None                            # end effector X offset, unset after power-on
+        self.arc_speed, self.arcs = None, []
         self.alarm, self.frozen, self.log = b"\0" * 16, False, []
 
     def handle(self, data):
@@ -177,6 +178,16 @@ class FakeDobot(FakeSerial):
                 self.holding = False
         elif command == 83:
             assert len(params) == 8
+        elif command == 100:
+            assert ctrl == 1 and len(params) == 16
+            self.arc_speed = struct.unpack("<4f", params)
+        elif command == 101:
+            assert ctrl == 3 and len(params) == 32
+            *through, _, x, y, z, _ = struct.unpack("<8f", params)
+            self.arcs.append((list(self.position), through, [x, y, z]))
+            self.index += 1
+            self.moving_to = [x, y, z]
+            reply = struct.pack("<Q", self.index)
         elif command == 84:
             assert ctrl == 3 and len(params) == 17
             mode, *target = struct.unpack("<B4f", params)
@@ -806,6 +817,34 @@ class DriverTests(TestCase):
         from pcb_line_sim import dobot_fk, dobot_ik
         self.assertEqual([round(v, 1) for v in dobot_ik(209.6, 0, 100.08)], [0.0, 3.0, 13.7])    # its joints
         self.assertAlmostEqual(dobot_fk(-0.01, 3.02, 13.67)[0], 209.6, delta=.1)
+
+    def test_lift_can_come_down_along_an_arc_that_ends_straight_down(self):
+        self.dobot.position = [209.7, 0.0, 100.0]                       # home, as on the real cell
+        config = {**CONFIG["dobot"], "lock_x_mm": 209.7, "belt_z_mm": -11.2, "travel_z_mm": 20.0,
+                  "limits_mm": {"x": [204.7, 214.7], "y": [-100, 100], "z": [-16, 60]}}
+        arm = hw.DobotArm(self.link, config, self.sleep, lambda: False)
+        arm.start()
+        self.assertEqual(self.dobot.arc_speed, (40.0, 40.0, 40.0, 40.0))   # 2 mm/s per percent at 20 %
+        arm.lift(211.1, -13.6, 50, 0, arc=True)
+        (start, through, end), = self.dobot.arcs
+        radius = 20.0 + 11.2
+        for point in (start, through, end):
+            self.assertAlmostEqual(point[0], 209.7, places=3)           # the arc never leaves the locked X
+        self.assertAlmostEqual(start[1], -13.6 + radius, places=3)      # beside the board, on the home side
+        self.assertAlmostEqual(start[2], 20.0, places=3)                # at travel height
+        self.assertAlmostEqual(end[1], -13.6, places=3)
+        self.assertAlmostEqual(end[2], -11.2, places=3)
+        centre = (start[1], end[2])                                     # level with the pick point: it ends
+        for point in (start, through, end):                             # moving straight down
+            self.assertAlmostEqual(math.dist(point[1:], centre), radius, places=3)
+        self.assertFalse(self.dobot.suction)
+        # An arc too small to come down on is refused before anything moves.
+        low = hw.DobotArm(self.link, {**config, "travel_z_mm": -5.0}, self.sleep, lambda: False)
+        low.start()
+        sent = self.dobot.index
+        with self.assertRaisesRegex(hw.DeviceFault, "원호로 내려가려면"):
+            low.lift(211.1, -13.6, 50, 0, arc=True)
+        self.assertEqual((self.dobot.index, len(self.dobot.arcs)), (sent, 1))
 
     def test_dobot_lift_checks_every_point_before_moving(self):
         arm = hw.DobotArm(self.link, CONFIG["dobot"], self.sleep, lambda: False)

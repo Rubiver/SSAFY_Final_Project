@@ -405,15 +405,52 @@ class DobotArm(Device):
             self.lock_x = x                        # the line the tool is on: not even a millimetre along X
         ratio = float(self.config["speed_percent"])
         self.link.call(83, self.link.WRITE, struct.pack("<2f", ratio, ratio))
+        # Arcs have their own speed: 2 mm/s per percent (40 mm/s at 20 %), the same in acceleration.
+        arc = max(10.0, 2 * ratio)
+        self.link.call(100, self.link.WRITE, struct.pack("<4f", arc, arc, arc, arc))
         self.link.start_queue()
+
+    def _arc(self, through, to):
+        """Circular move (Dobot ARC, "MoveC") from here through one point to another. With X locked all
+        three points share that X, so the whole arc stays on it."""
+        for point in (through, to):
+            self._check(*point)
+        with self.link.lock:
+            if self.halted:
+                raise DeviceFault("정지 상태에서는 Dobot을 움직일 수 없습니다.")
+            index = self.link.queue(101, struct.pack("<8f", *through, 0.0, *to, 0.0))
+        limit = time.monotonic() + self.config["move_timeout_s"]
+        while True:
+            self.wait(0.03)
+            alarms = self.link.alarms()
+            if alarms:
+                raise DeviceFault(f"Dobot 알람 발생: 코드 {', '.join(f'0x{a:02X}' for a in alarms)}")
+            if self.link.queue_index() >= index and math.dist(self.link.pose()[:3], to) < self.ARRIVED_MM:
+                return
+            if time.monotonic() > limit:
+                raise DeviceFault("Dobot이 제시간에 원호 이동을 끝내지 못했습니다.")
+
+    @staticmethod
+    def arc_points(x, y, belt, travel, side):
+        """Quarter circle onto (x, y, belt) that ends moving straight down, so the cup does not push the
+        board: centre at the pick height, radius travel - belt, starting beside the board along Y (side
+        +1 or -1) at travel height. Returns (start, through, end)."""
+        radius = travel - belt
+        centre = y + side * radius
+        start = (x, centre, belt + radius)
+        through = (x, centre - side * radius * math.sqrt(0.5), belt + radius * math.sqrt(0.5))
+        return start, through, (x, y, belt)
 
     def prepare(self):
         self.start()
         self._retreat()
 
-    def lift(self, x, y, height_mm=50.0, hold_s=3.0, put_back=True):
+    def lift(self, x, y, height_mm=50.0, hold_s=3.0, put_back=True, arc=False):
         """Pick the board at x, y, raise it height_mm straight up, hold it hold_s, then put it back
         where it was (or drop it there with put_back False). Every point is checked before moving.
+
+        arc: come down onto the board along a quarter circle (MoveC) instead of straight down; it
+        starts beside the board along Y, on the side the arm comes from, and ends moving straight down.
         """
         belt, travel = self.config["belt_z_mm"], self.config["travel_z_mm"]
         top = belt + height_mm
@@ -424,17 +461,29 @@ class DobotArm(Device):
                 raise DeviceFault(f"PCB 중심이 고정 X선({self.lock_x:.1f} mm)에서 {x - self.lock_x:+.1f} mm 떨어져 있습니다. "
                                   f"±{self.LOCK_REACH_MM:.0f} mm 안에 오도록 보드를 벨트 가운데에 놓으세요.")
             x = self.lock_x
-        for point in ((x, y, travel), (x, y, belt), (x, y, top)):
+        here = self.link.pose()[:3]
+        points = [(x, y, travel), (x, y, belt), (x, y, top)]
+        if arc:
+            if not travel - belt >= 10:
+                raise DeviceFault("원호로 내려가려면 travel_z_mm이 belt_z_mm보다 10 mm 이상 높아야 합니다.")
+            curve = self.arc_points(x, y, belt, travel, 1 if here[1] >= y else -1)
+            points += list(curve)
+        for point in points:
             self._check(*point)
         self.last = {"target_mm": [x, y], "seen_x_mm": seen_x, "error_mm": None}
-        here = self.link.pose()[:3]
         if here[2] < travel - self.ARRIVED_MM:
             self.state = "상승"
             self._move(*here[:2], travel, self.LINEAR_MOVE)    # never sweep across the belt low
-        self.state = "보드 위로 이동"
-        self._move(x, y, travel, self.JOINT_MOVE)
-        self.state = "하강 · 흡착"
-        self._move(x, y, belt, self.LINEAR_MOVE)
+        if arc:
+            self.state = "원호 시작점으로 이동"
+            self._move(*curve[0], self.JOINT_MOVE)
+            self.state = "원호로 하강 · 흡착"
+            self._arc(curve[1], curve[2])
+        else:
+            self.state = "보드 위로 이동"
+            self._move(x, y, travel, self.JOINT_MOVE)
+            self.state = "하강 · 흡착"
+            self._move(x, y, belt, self.LINEAR_MOVE)
         self.last["error_mm"] = math.dist(self.link.pose()[:2], (x, y))
         self.link.suction(True)
         self.wait(self.config["suction_wait_s"])
@@ -1741,14 +1790,16 @@ def cmd_lift(args):
           f"Dobot x {found['x_mm']:.1f}, y {found['y_mm']:.1f} mm, 흡착 높이 z {belt:.1f} mm")
     if lock is not None:
         print(f"X 고정: x는 {lock:.1f} mm 그대로, y와 z만 직선으로 움직입니다 (PCB 중심과 x 차이 {found['x_mm'] - lock:+.1f} mm)")
-    _confirm(f"Dobot이 이 좌표로 내려가 PCB를 흡착하고 {args.height:g} mm 올린 뒤 {args.hold:g}초 유지하고 " +
+    _confirm(f"Dobot이 이 좌표로 {'원호(MoveC)로 ' if getattr(args, 'arc', False) else ''}내려가 PCB를 흡착하고 "
+             f"{args.height:g} mm 올린 뒤 {args.hold:g}초 유지하고 " +
              ("그 자리에서 놓습니다(떨어뜨림)." if args.drop else "다시 내려놓습니다."))
     link = open_dobot(config["dobot"]["port"])
     arm = DobotArm(link, config["dobot"], time.sleep, lambda: False)
 
     def run():
         arm.start()
-        arm.lift(found["x_mm"], found["y_mm"], args.height, args.hold, put_back=not args.drop)
+        arm.lift(found["x_mm"], found["y_mm"], args.height, args.hold, put_back=not args.drop,
+                 arc=getattr(args, "arc", False))
     try:
         _guarded([arm], run)
     except SystemExit:
@@ -1947,6 +1998,7 @@ def main():
     item.add_argument("--height", type=float, default=50.0, help="들어 올릴 높이 mm (기본 50)")
     item.add_argument("--hold", type=float, default=3.0, help="들고 있을 시간 초 (기본 3)")
     item.add_argument("--drop", action="store_true", help="내려놓지 않고 들어 올린 자리에서 흡착을 끔")
+    item.add_argument("--arc", action="store_true", help="보드로 내려갈 때 원호(MoveC)로, 마지막은 수직으로 내려감")
     item.set_defaults(run=cmd_lift)
     for name in ("belt", "pick", "arm"):
         item = commands.add_parser(name)
