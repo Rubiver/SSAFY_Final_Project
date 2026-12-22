@@ -225,6 +225,20 @@ class BeltView:
         import numpy as np
         return transform(np.linalg.inv(self.matrix), point)
 
+    AGREE = 0.15        # board corners mapped back may be this far (share of the long side) from the image's
+
+    def agrees(self, frame):
+        """False if the calibration no longer fits the camera: the board found in the view, mapped
+        back, is not where the image itself shows it (the outline collapses or flies off)."""
+        plain = locate_board(frame)
+        try:
+            back = [self.to_frame(c) for c in self.locate(frame).corners]
+        except BoardNotFound:
+            return False
+        limit = self.AGREE * max(plain.size)
+        return all(min(math.dist(c, p) for p in plain.corners) <= limit for c in back) and \
+            all(min(math.dist(p, c) for c in back) <= limit for p in plain.corners)
+
     def to_robot(self, board):
         """Board centre and angle in the robot frame."""
         import numpy as np
@@ -320,11 +334,12 @@ class Inspector:
             "board_px": list(board.size), "corners_px": [in_frame(c) for c in board.corners], "robot": None,
             "inspected_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "model": model["label"], "device": str(device), "class_names": list(names.values()),
-            "settings": {"conf": conf, "imgsz": imgsz, "shots": len(frames)},
+            "settings": {"conf": conf, "imgsz": imgsz, "shots": len(frames),
+                         "belt_view": view is not None, "calibration_mismatch": calibration is not None and view is None},
             "timing_ms": {"locate": (located - began) * 1000, "infer": (finished - located) * 1000,
                           "total": (finished - began) * 1000},
         }
-        if calibration:
+        if view is not None:
             message["robot"] = {**view.to_robot(board), "calibration": calibration.source}
         return message
 
@@ -335,6 +350,12 @@ class Inspector:
         """
         from PIL import Image
         view = BeltView(frames[0], calibration) if calibration else None
+        if view is not None and not view.agrees(frames[0]):
+            # A calibration that no longer fits would warp the board, its outline and the crop the
+            # model sees; the board is cut straight from the image instead.
+            print("경고: 캘리브레이션이 카메라와 맞지 않아 검사에 쓰지 않았습니다. "
+                  "python pcb_line_devices.py calibrate 로 다시 맞추세요.", flush=True)
+            view = None
         locate = view.locate if view else locate_board
         board = locate(frames[0])
         for frame in frames[1:]:

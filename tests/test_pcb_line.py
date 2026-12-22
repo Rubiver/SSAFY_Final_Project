@@ -419,6 +419,28 @@ class LineTests(TestCase):
         self.assertNotIn("conf_source", self.line.run)
         self.assertEqual(self.line.cycles[0]["inspection"]["settings"]["conf"], 0.25)
 
+    def test_a_calibration_that_no_longer_fits_is_not_used_for_inspection(self):
+        import cv2
+        import numpy as np
+        from pcb_line_vision import BeltView, Calibration, Inspector
+        frame = np.full((1080, 1920, 3), 20, np.uint8)
+        cv2.fillPoly(frame, [np.int32([[760, 300], [1160, 310], [1150, 640], [750, 630]])], (40, 120, 50))
+        mm = np.float32([(260, 60), (260, -60), (180, -60), (180, 60)])
+        fits = Calibration(cv2.getPerspectiveTransform(np.float32([(700, 250), (1200, 250), (1200, 700), (700, 700)]), mm))
+        moved = Calibration(cv2.getPerspectiveTransform(np.float32([(100, 900), (400, 880), (380, 1000), (120, 1060)]), mm))
+        self.assertTrue(BeltView(frame, fits).agrees(frame))
+        self.assertFalse(BeltView(frame, moved).agrees(frame))
+        inspector = Inspector(self.predictions)
+        model = inspector.model()
+        for calibration, used in ((fits, True), (moved, False)):
+            message = inspector.inspect([frame] * 2, pcb_id="PCB-0001", model=model, calibration=calibration)
+            self.assertEqual((message["settings"]["belt_view"], message["settings"]["calibration_mismatch"]),
+                             (used, not used))
+            self.assertEqual(message["robot"] is not None, used)
+            corners = np.array(message["corners_px"])           # the outline stays on the board either way
+            self.assertTrue(np.all(corners[:, 0] > 700) and np.all(corners[:, 0] < 1210))
+            self.assertTrue(np.all(corners[:, 1] > 250) and np.all(corners[:, 1] < 690))
+
     def test_feeding_recovers_from_late_lost_and_passing_boards(self):
         from pcb_line import LineHalt
         from pcb_line_devices import BoardLost, BoardPassed, FeedTimeout

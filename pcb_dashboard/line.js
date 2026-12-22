@@ -47,6 +47,7 @@
         ["Dobot 좌표 (mm)", inspection.robot ? `${inspection.robot.x_mm.toFixed(1)}, ${inspection.robot.y_mm.toFixed(1)}` : "없음 (캘리브레이션 없음)"],
       ["회전각", `${inspection.angle_deg.toFixed(1)}°`],
       ["판정 시간", `${inspection.timing_ms.total.toFixed(0)} ms`]);
+    if (inspection?.settings?.calibration_mismatch) facts.push(["캘리브레이션", "카메라와 맞지 않아 검사에 쓰지 않음 · calibrate 다시 필요"]);
     $("facts").replaceChildren(...facts.map(([k, v]) => {const d = el("div"); d.append(el("dt", k), el("dd", v)); return d;}));
   }
 
