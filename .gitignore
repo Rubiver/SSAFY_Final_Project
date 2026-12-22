@@ -4,6 +4,9 @@
 !/README.md
 !/README_PCB_LINE.md
 !/tests/
+!/robodk_sim/
+/robodk_sim/results/
+__pycache__/
 !/pcb_dashboard/
 !/runs/
 !/.pcb_lab/
