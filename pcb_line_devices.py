@@ -399,8 +399,9 @@ class DobotArm(Device):
             x = self.link.pose()[0]
             if not abs(x - self.lock_x) <= self.ARRIVED_MM:
                 # Reaching the locked X would itself be a move along X.
-                raise DeviceFault(f"Dobot이 x={x:.1f} mm에 있지만 X는 {self.lock_x:.1f} mm로 고정입니다. "
-                                  "원점 복귀 후 pose로 x를 확인해 dobot.lock_x_mm에 넣으세요.")
+                raise DeviceFault(f"Dobot이 x={x:.1f} mm에 있지만 X는 {self.lock_x:.1f} mm로 고정이라 움직이지 않았습니다. "
+                                  "python pcb_line_devices.py home 으로 원점 복귀한 뒤 다시 실행하세요 "
+                                  "(원점 복귀 뒤에도 x가 다르면 pose 값으로 dobot.lock_x_mm를 고치세요).")
             self.lock_x = x                        # the line the tool is on: not even a millimetre along X
         ratio = float(self.config["speed_percent"])
         self.link.call(83, self.link.WRITE, struct.pack("<2f", ratio, ratio))
@@ -1751,7 +1752,8 @@ def cmd_lift(args):
     try:
         _guarded([arm], run)
     except SystemExit:
-        print("흡착이 켜진 채 멈췄을 수 있습니다. 보드를 받친 뒤 python pcb_line_devices.py release 로 흡착을 끄세요.")
+        if arm.last is not None:                   # it got past the checks, so it may hold the board
+            print("흡착이 켜진 채 멈췄을 수 있습니다. 보드를 받친 뒤 python pcb_line_devices.py release 로 흡착을 끄세요.")
         raise
     finally:
         link.serial.close()
@@ -1846,6 +1848,7 @@ def cmd_calibrate(args):
           f"닿았을 때 z 평균 {sum(heights) / len(heights):.1f} mm → dobot.belt_z_mm의 참고값")
     if result.points == 4:
         print("4점은 항상 오차 0으로 맞으므로, 정확도를 확인하려면 마커를 5점 이상 사용하세요.")
+    print("팔을 손으로 옮겼으니, 움직이는 명령(lift 등) 전에 python pcb_line_devices.py home 으로 원점 복귀하세요.")
 
 
 def cmd_teach(args):

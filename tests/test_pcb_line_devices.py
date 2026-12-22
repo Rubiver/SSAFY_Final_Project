@@ -509,7 +509,7 @@ class DriverTests(TestCase):
         self.assertAlmostEqual(camera.board_offset(), board.center[0] / 1920 - .5)
 
     def test_feed_starts_again_after_a_short_wifi_gap_but_not_forever(self):
-        self.line.boards, self.line.approach = ["OK"], 60                      # the gap comes before the board
+        self.line.boards, self.line.approach = ["OK"], 10 ** 9                 # no board until the gap is over
         belt = self.belt(lease=.3)
         port = self.pi.config["port"]
         output, result = io.StringIO(), []
@@ -527,6 +527,7 @@ class DriverTests(TestCase):
         self.until(lambda: not self.line.motor.running)
         time.sleep(.3)
         self.pi.config["port"] = port                                       # and is back
+        self.line.approach = 0                                              # now the board comes
         thread.join(20)
         self.assertEqual(result, [None])
         self.assertIn("다시 확인하고 출발합니다 (1/3)", output.getvalue())
@@ -741,7 +742,7 @@ class DriverTests(TestCase):
             arm.sort(230.6, 5, 0)                                       # the reject bin is at x 60
         self.assertEqual(len(sent), count)
         self.dobot.position = [215.0, 0.0, 10.0]
-        with self.assertRaisesRegex(hw.DeviceFault, "고정입니다"):
+        with self.assertRaisesRegex(hw.DeviceFault, "고정이라 움직이지 않았습니다.*home"):
             hw.DobotArm(self.link, config, self.sleep, lambda: False).start()
 
     def test_pose_shows_the_tool_the_joints_and_the_lock(self):
