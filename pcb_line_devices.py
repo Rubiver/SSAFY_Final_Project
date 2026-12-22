@@ -13,6 +13,7 @@ Each class has the methods of its simulated counterpart in pcb_line_sim.py.
   python pcb_line_devices.py home         # Dobot homing          (moves the robot)
   python pcb_line_devices.py belt|pick|arm --repeat N            (moves the robot)
   python pcb_line_devices.py belt --stop-only     # belt and camera only: stop the board at the centre
+  python pcb_line_devices.py belt --stop-only --trace   # ... and print every frame the stop looks at
 
 Protocol sources: Dobot Communication Protocol V1.1.5 (2019-08-05); Feetech STS register table and
 packet format from LeRobot v0.4.0 and scservo_sdk. The conveyor motor runs on a Raspberry Pi (pcb_belt_rpi.py). None of this has run on real equipment yet.
@@ -722,6 +723,8 @@ class Conveyor(Device):
     """
     name = "컨베이어 (라즈베리파이)"
     CONFIRM = 2                                    # frames in a row, so one flicker cannot stop the belt
+    LOST = 6                                       # frames without a whole board before it counts as gone:
+                                                   # an outline touching the roi edge flickers for a frame or two
     LAPSES = 3                                     # Wi-Fi gaps a feed may restart after
     CENTER = 0.03                                  # order the stop this near the centre; the belt runs on a little
     RESTING = 0.15                                 # a board already this near is photographed where it lies
@@ -759,7 +762,7 @@ class Conveyor(Device):
                 offset = self.camera.board_offset()
                 if offset is None:
                     seen, lost = 0, lost + 1
-                    if last is not None and lost >= self.CONFIRM:
+                    if last is not None and lost >= self.LOST:
                         self.hub.stop()
                         raise DeviceFault("보드가 화면 중앙에서 멈추지 못하고 지나갔습니다. 벨트 속도를 낮추세요.")
                 else:
@@ -784,7 +787,7 @@ class Conveyor(Device):
         self.state = "정지 · 카메라 확인"
         self.wait(0.4)
         self.camera.flush()
-        if self.camera.board_offset() is None:
+        if all(self.camera.board_offset() is None for _ in range(self.LOST)):
             # A board cut off by the image edge could hide its defect and pass as good.
             raise DeviceFault("벨트가 멈춘 뒤 보드가 화면을 벗어났습니다. 벨트 속도를 낮추거나 roi를 넓히세요.")
 
@@ -830,6 +833,7 @@ class RealSense(Device):
     EDGE_MARGIN = 0.01                             # fraction of the frame width
     AUTO_WARMUP_FRAMES = 25
     calibration = belt = None
+    trace = False                                  # print every frame the belt stop looks at
 
     def __init__(self, config, wait):
         super().__init__(wait)
@@ -947,11 +951,18 @@ class RealSense(Device):
         """
         frame = self._frame()
         board, whole = self.find_board(frame)
-        if not whole:
-            return None
-        axis = "xy".index(self.config["belt_axis"])
-        size = (frame.shape[1], frame.shape[0])[axis]
-        return (board.center[axis] - stop_point(self.config["roi"], frame.shape, axis)) / size
+        offset = None
+        if whole:
+            axis = "xy".index(self.config["belt_axis"])
+            size = (frame.shape[1], frame.shape[0])[axis]
+            offset = (board.center[axis] - stop_point(self.config["roi"], frame.shape, axis)) / size
+        if self.trace:
+            # Every frame the stop decision sees, as belt --trace prints it.
+            center = [None, None] if board is None else [round(v) for v in board.center]
+            size = None if board is None else round(max(board.size))
+            print(f"[trace] board_x={center[0]} board_y={center[1]} 긴변={size} whole={whole} "
+                  f"offset={None if offset is None else round(offset, 3)}", flush=True)
+        return offset
 
     def find_board(self, frame):
         """(board or None, whether all of it lies clear of the image and roi edges)."""
@@ -1950,6 +1961,7 @@ def cmd_motion(args):
         devices, action, first = [arm], arm.transfer, arm.prepare
     else:
         camera = RealSense(config["camera"], time.sleep)
+        camera.trace = getattr(args, "trace", False)
         if args.command == "belt":
             belt = Conveyor(BeltHub(config["conveyor"]), camera, config["conveyor"], time.sleep)
             devices, first = [belt], belt.prepare
@@ -2010,6 +2022,8 @@ def main():
         if name == "belt":
             item.add_argument("--stop-only", action="store_true",
                               help="화면 중앙에서 멈추기만 하고 배출하지 않음 (release_mm, speed_mm_s 없이 시험)")
+            item.add_argument("--trace", action="store_true",
+                              help="프레임마다 보드 위치, 잘림 여부(whole), offset을 출력")
         item.set_defaults(run=cmd_motion)
     args = parser.parse_args()
     try:

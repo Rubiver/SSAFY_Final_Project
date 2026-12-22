@@ -421,6 +421,42 @@ class DriverTests(TestCase):
         self.assertRegex(output.getvalue(), r"정지 위치: 화면 중앙에서 [+-]\d+\.\d%")
         self.assertIn("성공 1/1회", output.getvalue())
 
+    def test_a_board_flickering_out_for_a_few_frames_still_stops_at_the_centre(self):
+        # On the real cell the outline touched the roi edge for a frame (whole=False) on its way in.
+        self.line.boards = ["OK"]
+        belt = self.belt()
+        original, calls = belt.camera.board_offset, []
+
+        def flicker():
+            value = original()
+            calls.append(value)
+            seen = [v for v in calls if v is not None]
+            if len(seen) in (2, 3, 4, 5) and value is not None and value < -.05:
+                return None                                        # four frames in a row, cut off
+            return value
+        belt.camera.board_offset = flicker
+        with redirect_stdout(io.StringIO()):
+            self.assertIsNone(belt.feed())
+        self.assertEqual(self.line.motor.log, ["on", "off"])
+        self.assertLess(abs(original()), belt.CENTER + .01)
+        # Right after the stop a flickering frame or two is not taken for a board gone off screen.
+        script = iter(["look", None, None])                       # resting at the centre, then two flickers
+        belt.camera.board_offset = lambda: original() if (step := next(script, "look")) == "look" else step
+        log = list(self.line.motor.log)
+        self.assertIsNone(belt.feed())
+        self.assertEqual(self.line.motor.log, log)                # it was already there: no motion
+
+    def test_trace_prints_every_frame_the_stop_looks_at(self):
+        self.line.boards = ["OK"]
+        belt = self.belt()
+        belt.camera.trace = True
+        output = io.StringIO()
+        with redirect_stdout(output):
+            belt.feed()
+        lines = [line for line in output.getvalue().splitlines() if line.startswith("[trace]")]
+        self.assertIn("[trace] board_x=None board_y=None 긴변=None whole=False offset=None", lines)
+        self.assertRegex(lines[-1], r"\[trace\] board_x=\d+ board_y=\d+ 긴변=\d+ whole=True offset=-?0\.0\d+$")
+
     def test_fast_board_is_caught_when_it_crosses_the_centre_between_two_frames(self):
         self.line.boards, self.line.start, self.line.step = ["OK"], -60, 35        # -25 mm, then +10 mm
         belt = self.belt()
