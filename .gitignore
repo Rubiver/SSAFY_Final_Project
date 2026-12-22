@@ -21,6 +21,7 @@
 !/pcb_line_vision.py
 !/pcb_print_sheet.py
 !/pcb_real_finetune.py
+!/colab_yolo_upgrade.ipynb
 !/pcb_train_improved.json
 !/pcb_training.py
 !/pcb_utils.py

@@ -1,18 +1,26 @@
-"""Collect D435i real board crops, auto-label NG boards via homography, and fine-tune YOLO.
+"""Collect D435i real board crops, synthesize D435i camera-domain & golden OK samples,
+auto-label NG boards via homography, fine-tune YOLO, and benchmark OK/NG separation.
 
-Workflow on the real camera PC:
-  1. Capture OK and NG boards (5-10 shots per board, varied positions/angles):
+Workflows:
+  A. Zero-capture domain upgrade (HRIPCB + golden OK boards + D435i camera degradation):
+       python pcb_real_finetune.py build --hripcb ~/final_base_yolo/yolo_0918/HRIPCB \\
+           --camera-sim 1 --golden-sim 12 --val-mode mixed
+       python pcb_real_finetune.py train --epochs 50 --imgsz 960 --batch 8
+
+  B. With real D435i captures (5-10 shots per board, varied positions/angles):
        python pcb_real_finetune.py capture --board OK-03 --tag coated
        python pcb_real_finetune.py capture --board 08_mouse_bite_09 --tag matte
-  2. Auto-map HRIPCB labels onto NG crops and build the combined dataset (PCB_REAL_FT):
-       python pcb_real_finetune.py build --hripcb ~/final_base_yolo/yolo_0918/HRIPCB
-  3. Fine-tune from the current best.pt and evaluate real OK/NG separation:
-       python pcb_real_finetune.py train --epochs 40 --batch 8
+       python pcb_real_finetune.py build --hripcb ~/final_base_yolo/yolo_0918/HRIPCB \\
+           --camera-sim 1 --golden-sim 8
+       python pcb_real_finetune.py train --epochs 40 --imgsz 960 --batch 8
+       python pcb_real_finetune.py eval-real --weights runs/pcb/PCB_REAL_FT/real_ft_960/weights/best.pt \\
+           --baseline runs/pcb/HRIPCB/finetune/weights/best.pt
 """
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 import argparse
+import io
 import json
 import math
 import os
@@ -25,7 +33,9 @@ from pcb_utils import IMAGE_SUFFIXES, read_labels
 
 ROOT = Path(__file__).resolve().parent
 CAPTURES_DIR = ROOT / ".pcb_lab" / "real_captures"
+GOLDEN_DIR = ROOT / ".pcb_lab" / "line" / "golden"
 DEFAULT_DATASET = "PCB_REAL_FT"
+DEFAULT_THRESHOLDS = (0.15, 0.20, 0.25, 0.30, 0.32, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60)
 HRIPCB_NAMES = {
     0: "missing_hole",
     1: "mouse_bite",
@@ -282,6 +292,116 @@ def _link_or_copy(src, dst):
         shutil.copy2(src, dst)
 
 
+def _dump_data_yaml(spec):
+    """Serialize YOLO data.yaml cleanly even in minimal environments without PyYAML."""
+    try:
+        import yaml
+        return yaml.safe_dump(spec, allow_unicode=True, sort_keys=False)
+    except ImportError:
+        lines = [
+            f"path: {spec['path']}",
+            f"train: {spec['train']}",
+            f"val: {spec['val']}",
+            f"test: {spec['test']}",
+            f"nc: {spec['nc']}",
+            "names:",
+        ]
+        for key, value in spec["names"].items():
+            lines.append(f"  {key}: {value}")
+        return "\n".join(lines) + "\n"
+
+
+# --- D435i camera-domain simulation & golden OK negative mining --------------------------
+
+def simulate_d435i_camera(image, rng, *, target_long_range=(520, 780), allow_flip=False):
+    """Apply photometric & resolution degradation mimicking D435i captures of printed PCBs.
+
+    Geometry (aspect ratio / coordinates) is preserved unless allow_flip=True (OK boards only),
+    so normalized YOLO bounding boxes on NG images remain exact.
+    """
+    from PIL import Image, ImageChops, ImageEnhance, ImageFilter
+
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+    img = image.convert("RGB")
+    if allow_flip:
+        if rng.random() < 0.5:
+            img = img.transpose(getattr(Image, "Transpose", Image).FLIP_LEFT_RIGHT)
+        if rng.random() < 0.5:
+            img = img.transpose(getattr(Image, "Transpose", Image).FLIP_TOP_BOTTOM)
+
+    # 1. Downscale to D435i conveyor crop resolution (~520-780px long edge)
+    w, h = img.size
+    long_side = max(w, h)
+    lo, hi = target_long_range
+    target_long = rng.randint(min(lo, hi), max(lo, hi))
+    if long_side > target_long:
+        scale = target_long / float(long_side)
+        img = img.resize((max(16, round(w * scale)), max(16, round(h * scale))), resample)
+
+    # 2. Subtle fixed-focus defocus / conveyor motion blur
+    if rng.random() < 0.75:
+        img = img.filter(ImageFilter.GaussianBlur(radius=rng.uniform(0.3, 1.1)))
+
+    # 3. White-balance / print ink color-cast shift (per-channel LUT)
+    r_gain = rng.uniform(0.91, 1.09)
+    g_gain = rng.uniform(0.93, 1.07)
+    b_gain = rng.uniform(0.90, 1.10)
+    lut = (
+        [min(255, max(0, int(round(i * r_gain)))) for i in range(256)] +
+        [min(255, max(0, int(round(i * g_gain)))) for i in range(256)] +
+        [min(255, max(0, int(round(i * b_gain)))) for i in range(256)]
+    )
+    img = img.point(lut)
+
+    # 4. Exposure / contrast / saturation drift
+    img = ImageEnhance.Brightness(img).enhance(rng.uniform(0.84, 1.18))
+    img = ImageEnhance.Contrast(img).enhance(rng.uniform(0.80, 1.18))
+    img = ImageEnhance.Color(img).enhance(rng.uniform(0.78, 1.15))
+
+    # 5. Soft overhead lighting / glossy glare gradient
+    if rng.random() < 0.65:
+        gw, gh = 24, 24
+        cx, cy = rng.uniform(0.15, 0.85), rng.uniform(0.15, 0.85)
+        spread = rng.uniform(0.28, 0.65)
+        peak = rng.uniform(110.0, 210.0)
+        pixels = []
+        for py in range(gh):
+            ny = (py + 0.5) / gh
+            for px in range(gw):
+                nx = (px + 0.5) / gw
+                d2 = ((nx - cx) ** 2 + (ny - cy) ** 2) / (2.0 * spread * spread)
+                val = int(max(0, min(255, round(peak * math.exp(-d2)))))
+                pixels.append((val, val, val))
+        glare = Image.new("RGB", (gw, gh))
+        glare.putdata(pixels)
+        glare = glare.resize(img.size, resample)
+        screened = ImageChops.screen(img, glare)
+        img = Image.blend(img, screened, rng.uniform(0.08, 0.28))
+
+    # 6. Mild RGB stream JPEG compression texture
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=rng.randint(72, 92), subsampling=0)
+    buf.seek(0)
+    with Image.open(buf) as decoded:
+        return decoded.convert("RGB")
+
+
+def load_golden_templates(golden_dir=GOLDEN_DIR):
+    """Load cropped defect-free golden PCB templates from .pcb_lab/line/golden/index.json."""
+    golden_path = Path(golden_dir)
+    index_file = golden_path / "index.json"
+    if not index_file.is_file():
+        return []
+    index = json.loads(index_file.read_text(encoding="utf-8"))
+    templates = []
+    for code in sorted(index):
+        entry = index[code]
+        img_file = golden_path / entry["file"]
+        if img_file.is_file():
+            templates.append({"board_code": code, "path": img_file, "crop": entry.get("crop")})
+    return templates
+
+
 # --- Commands ----------------------------------------------------------------------------
 
 def cmd_capture(args):
@@ -378,19 +498,23 @@ def cmd_capture(args):
 
 
 def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_DATASET,
-                  real_repeat=5, val_ratio=0.2, min_inliers=15, val_mode="real", seed=42, root=ROOT):
-    """Auto-label real captures and assemble a YOLO dataset combining HRIPCB + real captures."""
-    import numpy as np
+                  real_repeat=5, val_ratio=0.2, min_inliers=15, val_mode="real", seed=42, root=ROOT,
+                  camera_sim=0, camera_sim_val=0, golden_dir=None, golden_sim=0, golden_val=0):
+    """Assemble a D435i-ready YOLO dataset from HRIPCB, golden OK boards, and optional real captures."""
     from PIL import Image
-    import yaml
 
     hripcb = Path(hripcb_dir).expanduser().resolve()
     if not (hripcb / "data.yaml").is_file():
         raise FileNotFoundError(f"HRIPCB data.yaml을 찾지 못했습니다: {hripcb / 'data.yaml'}")
     captures_dir = Path(captures_dir).resolve()
     records = read_manifest(captures_dir)
-    if not records:
-        raise ValueError(f"촬영된 실촬영 기록이 없습니다: {manifest_path(captures_dir)}")
+
+    golden_templates = load_golden_templates(golden_dir) if golden_dir is not None and (golden_sim > 0 or golden_val > 0) else []
+    if not records and camera_sim <= 0 and not golden_templates:
+        raise ValueError(
+            f"촬영된 실촬영 기록이 없고({manifest_path(captures_dir)}), "
+            "camera_sim / golden_sim 옵션도 비활성화되어 있습니다."
+        )
 
     out_dir = Path(root).resolve() / output_name
     if out_dir.exists():
@@ -401,10 +525,14 @@ def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_
     preview_dir = out_dir / "previews"
     preview_dir.mkdir(parents=True, exist_ok=True)
 
-    # Cache loaded HRIPCB source images & labels
+    # Cache loaded HRIPCB source images & labels for real NG captures
     src_cache = {}
     mapped_samples = []
     skipped = []
+    has_real_ng = any(rec.get("truth") != "OK" for rec in records)
+    np = None
+    if has_real_ng:
+        import numpy as np
 
     for rec in records:
         img_path = captures_dir / rec["file"]
@@ -423,7 +551,8 @@ def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_
             if s_img is None or s_lbl is None:
                 src_cache[stem] = None
             else:
-                rgb = np.array(Image.open(s_img).convert("RGB"))
+                with Image.open(s_img) as opened:
+                    rgb = np.array(opened.convert("RGB"))
                 boxes = read_labels(s_lbl, len(HRIPCB_NAMES))
                 src_cache[stem] = (rgb, boxes)
         cached = src_cache[stem]
@@ -431,7 +560,8 @@ def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_
             skipped.append({"file": rec["file"], "reason": f"hripcb_not_found:{stem}"})
             continue
         src_rgb, src_boxes = cached
-        dst_rgb = np.array(Image.open(img_path).convert("RGB"))
+        with Image.open(img_path) as opened:
+            dst_rgb = np.array(opened.convert("RGB"))
         matrix, inliers, matches = estimate_homography(src_rgb, dst_rgb, min_inliers=min_inliers)
         if matrix is None:
             skipped.append({"file": rec["file"], "reason": f"homography_failed(inliers={inliers},matches={matches})"})
@@ -447,13 +577,15 @@ def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_
         draw_preview(dst_rgb, dst_boxes).save(preview_dir / Path(rec["file"]).name, quality=92)
         mapped_samples.append({**rec, "image_path": img_path, "boxes": dst_boxes, "inliers": inliers})
 
-    if not mapped_samples:
+    if records and not mapped_samples and camera_sim <= 0 and not golden_templates:
         raise ValueError(f"유효하게 매핑된 실촬영 샘플이 0장입니다. 스킵 사유: {skipped[:5]}")
 
     real_train, real_val = split_real_samples(mapped_samples, val_ratio=val_ratio, seed=seed)
+    rng = random.Random(seed)
 
-    # 1. Add base HRIPCB train images/labels
+    # 1. Add base HRIPCB train images/labels (+ optional D435i camera-domain simulated copies)
     hripcb_train_count = 0
+    camera_sim_train_count = 0
     for img_path in sorted((hripcb / "images" / "train").rglob("*")):
         if img_path.suffix.lower() not in IMAGE_SUFFIXES:
             continue
@@ -463,6 +595,15 @@ def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_
         _link_or_copy(img_path, out_dir / "images" / "train" / f"hri_{img_path.name}")
         _link_or_copy(lbl_path, out_dir / "labels" / "train" / f"hri_{img_path.stem}.txt")
         hripcb_train_count += 1
+        if camera_sim > 0:
+            with Image.open(img_path) as opened:
+                base_img = opened.convert("RGB")
+                for copy_idx in range(int(camera_sim)):
+                    sim_stem = f"sim_hri_{img_path.stem}_s{copy_idx}"
+                    degraded = simulate_d435i_camera(base_img, rng, allow_flip=False)
+                    degraded.save(out_dir / "images" / "train" / f"{sim_stem}.jpg", quality=92, subsampling=0)
+                    _link_or_copy(lbl_path, out_dir / "labels" / "train" / f"{sim_stem}.txt")
+                    camera_sim_train_count += 1
 
     # 2. Add real train samples (oversampled by real_repeat)
     for idx, sample in enumerate(real_train):
@@ -473,13 +614,36 @@ def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_
             _link_or_copy(sample["image_path"], out_dir / "images" / "train" / f"{stem}{sample['image_path'].suffix}")
             (out_dir / "labels" / "train" / f"{stem}.txt").write_text(label_text, encoding="utf-8")
 
-    # 3. Populate val split
+    # 3. Add golden OK (empty-label) D435i-simulated negative samples for train & val
+    golden_train_count = 0
+    golden_val_count = 0
+    for tmpl in golden_templates:
+        with Image.open(tmpl["path"]) as opened:
+            board_img = opened.convert("RGB")
+            if tmpl.get("crop"):
+                board_img = board_img.crop(tuple(tmpl["crop"]))
+            for idx in range(max(0, int(golden_sim))):
+                stem = f"golden_ok_{tmpl['board_code']}_{idx:02d}"
+                degraded = simulate_d435i_camera(board_img, rng, allow_flip=True)
+                degraded.save(out_dir / "images" / "train" / f"{stem}.jpg", quality=92, subsampling=0)
+                (out_dir / "labels" / "train" / f"{stem}.txt").write_text("", encoding="utf-8")
+                golden_train_count += 1
+            for idx in range(max(0, int(golden_val))):
+                stem = f"golden_val_{tmpl['board_code']}_{idx:02d}"
+                degraded = simulate_d435i_camera(board_img, rng, allow_flip=True)
+                degraded.save(out_dir / "images" / "val" / f"{stem}.jpg", quality=92, subsampling=0)
+                (out_dir / "labels" / "val" / f"{stem}.txt").write_text("", encoding="utf-8")
+                golden_val_count += 1
+
+    # 4. Populate val split
     use_real_val = len(real_val) > 0
     for idx, sample in enumerate(real_val):
         stem = f"real_val_{idx:04d}_{Path(sample['file']).stem}"
         _link_or_copy(sample["image_path"], out_dir / "images" / "val" / f"{stem}{sample['image_path'].suffix}")
         (out_dir / "labels" / "val" / f"{stem}.txt").write_text(format_yolo_labels(sample["boxes"]), encoding="utf-8")
 
+    hripcb_val_count = 0
+    camera_sim_val_count = 0
     if val_mode == "mixed" or not use_real_val:
         for img_path in sorted((hripcb / "images" / "val").rglob("*")):
             if img_path.suffix.lower() not in IMAGE_SUFFIXES:
@@ -489,8 +653,18 @@ def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_
                 continue
             _link_or_copy(img_path, out_dir / "images" / "val" / f"hri_{img_path.name}")
             _link_or_copy(lbl_path, out_dir / "labels" / "val" / f"hri_{img_path.stem}.txt")
+            hripcb_val_count += 1
+            if camera_sim_val > 0:
+                with Image.open(img_path) as opened:
+                    base_img = opened.convert("RGB")
+                    for copy_idx in range(int(camera_sim_val)):
+                        sim_stem = f"sim_val_{img_path.stem}_s{copy_idx}"
+                        degraded = simulate_d435i_camera(base_img, rng, allow_flip=False)
+                        degraded.save(out_dir / "images" / "val" / f"{sim_stem}.jpg", quality=92, subsampling=0)
+                        _link_or_copy(lbl_path, out_dir / "labels" / "val" / f"{sim_stem}.txt")
+                        camera_sim_val_count += 1
 
-    # 4. Populate test split from HRIPCB test so audit_dataset() and dashboard evaluation work
+    # 5. Populate test split from HRIPCB test so audit_dataset() and dashboard evaluation work
     for img_path in sorted((hripcb / "images" / "test").rglob("*")):
         if img_path.suffix.lower() not in IMAGE_SUFFIXES:
             continue
@@ -508,12 +682,17 @@ def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_
         "nc": len(HRIPCB_NAMES),
         "names": HRIPCB_NAMES,
     }
-    (out_dir / "data.yaml").write_text(yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    (out_dir / "data.yaml").write_text(_dump_data_yaml(spec), encoding="utf-8")
 
     report = {
         "dataset": output_name,
         "hripcb_dir": str(hripcb),
         "hripcb_train": hripcb_train_count,
+        "camera_sim_train": camera_sim_train_count,
+        "golden_ok_train": golden_train_count,
+        "golden_ok_val": golden_val_count,
+        "hripcb_val": hripcb_val_count,
+        "camera_sim_val": camera_sim_val_count,
         "real_total": len(mapped_samples),
         "real_ok": sum(s["truth"] == "OK" for s in mapped_samples),
         "real_ng": sum(s["truth"] == "NG" for s in mapped_samples),
@@ -529,7 +708,197 @@ def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_
     return report
 
 
+# --- OK/NG evaluation & optimal threshold analysis ---------------------------------------
+
+def load_eval_items(source="val", *, dataset=DEFAULT_DATASET, captures_dir=CAPTURES_DIR, root=ROOT):
+    """Collect [(path, truth, label_name)] for evaluation from val split, captures manifest, or OK/NG dir."""
+    root = Path(root).resolve()
+    items = []
+    if source == "val":
+        val_dir = root / dataset / "images" / "val"
+        lbl_dir = root / dataset / "labels" / "val"
+        if not val_dir.is_dir():
+            raise FileNotFoundError(f"val 이미지 폴더를 찾지 못했습니다: {val_dir}")
+        real_imgs = sorted(p for p in val_dir.glob("real_val_*") if p.suffix.lower() in IMAGE_SUFFIXES)
+        if real_imgs:
+            chosen = real_imgs
+            source_kind = "real_val"
+        else:
+            sim_imgs = sorted(
+                p for p in val_dir.iterdir()
+                if p.suffix.lower() in IMAGE_SUFFIXES and (p.name.startswith("sim_val_") or p.name.startswith("golden_val_"))
+            )
+            chosen = sim_imgs or sorted(p for p in val_dir.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES)
+            source_kind = "sim_val" if sim_imgs else "all_val"
+        for img_path in chosen:
+            lbl_path = lbl_dir / f"{img_path.stem}.txt"
+            truth = "NG" if (lbl_path.is_file() and lbl_path.read_text(encoding="utf-8").strip()) else "OK"
+            items.append({"path": img_path, "truth": truth, "name": img_path.name})
+        return items, source_kind
+
+    if source == "captures":
+        cap_dir = Path(captures_dir).resolve()
+        for rec in read_manifest(cap_dir):
+            img_path = cap_dir / rec["file"]
+            if img_path.is_file() and rec.get("truth") in ("OK", "NG"):
+                items.append({"path": img_path, "truth": rec["truth"], "name": rec["file"]})
+        return items, "captures"
+
+    folder = Path(source).expanduser().resolve()
+    if not folder.is_dir():
+        raise FileNotFoundError(f"평가 폴더를 찾지 못했습니다: {folder}")
+    for sub in sorted(folder.iterdir()):
+        if not sub.is_dir():
+            continue
+        upper = sub.name.upper()
+        if upper not in ("OK", "NG"):
+            continue
+        for img_path in sorted(sub.rglob("*")):
+            if img_path.is_file() and img_path.suffix.lower() in IMAGE_SUFFIXES:
+                items.append({"path": img_path, "truth": upper, "name": f"{upper}/{img_path.name}"})
+    return items, f"folder:{folder.name}"
+
+
+def summarize_ok_ng(entries, *, thresholds=DEFAULT_THRESHOLDS, names=HRIPCB_NAMES):
+    """Compute OK/NG separation metrics, per-class false positive breakdown, and optimal conf threshold."""
+    ok_entries = [e for e in entries if e["truth"] == "OK"]
+    ng_entries = [e for e in entries if e["truth"] == "NG"]
+    n_ok, n_ng = len(ok_entries), len(ng_entries)
+
+    sweep = []
+    for conf in thresholds:
+        ok_pass = sum(e["top_conf"] < conf for e in ok_entries)
+        ok_fp = n_ok - ok_pass
+        ng_catch = sum(e["top_conf"] >= conf for e in ng_entries)
+        specificity = (ok_pass / n_ok) if n_ok else None
+        fpr = (ok_fp / n_ok) if n_ok else None
+        recall = (ng_catch / n_ng) if n_ng else None
+        precision = (ng_catch / (ng_catch + ok_fp)) if (ng_catch + ok_fp) else (1.0 if n_ng == 0 else 0.0)
+        f1 = (2 * precision * recall / (precision + recall)) if (recall is not None and (precision + recall) > 0) else 0.0
+        if specificity is not None and recall is not None:
+            balanced_acc = (specificity + recall) / 2.0
+        elif specificity is not None:
+            balanced_acc = specificity
+        elif recall is not None:
+            balanced_acc = recall
+        else:
+            balanced_acc = 0.0
+        sweep.append({
+            "conf": round(float(conf), 3),
+            "ok_pass": ok_pass,
+            "ok_total": n_ok,
+            "specificity": round(specificity, 4) if specificity is not None else None,
+            "fpr": round(fpr, 4) if fpr is not None else None,
+            "ng_catch": ng_catch,
+            "ng_total": n_ng,
+            "recall": round(recall, 4) if recall is not None else None,
+            "precision": round(precision, 4),
+            "f1": round(f1, 4),
+            "balanced_acc": round(balanced_acc, 4),
+        })
+
+    if n_ok and n_ng:
+        recommended = max(
+            sweep,
+            key=lambda row: (row["f1"], row["balanced_acc"], row["specificity"] or 0.0, -row["conf"]),
+        )
+    elif n_ok:
+        recommended = max(sweep, key=lambda row: (row["specificity"] or 0.0, -row["conf"]))
+    elif n_ng:
+        recommended = max(sweep, key=lambda row: (row["recall"] or 0.0, row["conf"]))
+    else:
+        recommended = sweep[0] if sweep else None
+
+    def fp_breakdown(conf_cut):
+        counts = Counter()
+        for entry in ok_entries:
+            for box in entry.get("boxes", ()):
+                if box["confidence"] >= conf_cut:
+                    cls_name = names.get(int(box["class_id"]), str(box["class_id"]))
+                    counts[cls_name] += 1
+        return dict(counts.most_common())
+
+    rec_conf = recommended["conf"] if recommended else 0.25
+    worst_ok = sorted(ok_entries, key=lambda e: -e["top_conf"])[:5]
+    weakest_ng = sorted(ng_entries, key=lambda e: e["top_conf"])[:5]
+    return {
+        "counts": {"ok": n_ok, "ng": n_ng, "total": len(entries)},
+        "recommended": recommended,
+        "fp_by_class_at_recommended": fp_breakdown(rec_conf),
+        "fp_by_class_at_025": fp_breakdown(0.25),
+        "worst_ok": [{"name": e["name"], "top_conf": round(e["top_conf"], 4)} for e in worst_ok],
+        "weakest_ng": [{"name": e["name"], "top_conf": round(e["top_conf"], 4)} for e in weakest_ng],
+        "sweep": sweep,
+    }
+
+
+def evaluate_weights_on_items(weights, items, *, imgsz=960, locate=False):
+    """Run a YOLO checkpoint over evaluation items and return summarized OK/NG metrics."""
+    from PIL import Image
+    import torch
+    from ultralytics import YOLO
+    from pcb_line_vision import RAW_CONF, fuse
+
+    weights_path = Path(weights).expanduser().resolve()
+    model = YOLO(str(weights_path))
+    device = 0 if torch.cuda.is_available() else "cpu"
+    entries = []
+    locate_board_fn = None
+    np = None
+    if locate:
+        import numpy as np
+        from pcb_line_vision import locate_board as locate_board_fn
+
+    for item in items:
+        with Image.open(item["path"]) as opened:
+            pil_img = opened.convert("RGB")
+        if locate and locate_board_fn is not None:
+            frame = np.array(pil_img)
+            board = locate_board_fn(frame)
+            crop, _ = board.crop(frame)
+            infer_input = Image.fromarray(crop)
+        else:
+            infer_input = pil_img
+        result = model.predict(infer_input, conf=RAW_CONF, imgsz=imgsz,
+                               device=device, verbose=False, save=False)[0]
+        boxes = [{"class_id": int(b.cls[0].item()), "confidence": float(b.conf[0].item()),
+                  "xyxy": [float(v) for v in b.xyxy[0].tolist()]} for b in result.boxes]
+        fused = fuse([boxes])
+        top_conf = max((b["confidence"] for b in fused), default=0.0)
+        entries.append({
+            "name": item["name"],
+            "truth": item["truth"],
+            "top_conf": top_conf,
+            "boxes": [{"class_id": b["class_id"], "confidence": b["confidence"]} for b in fused],
+        })
+    summary = summarize_ok_ng(entries)
+    summary["weights"] = str(weights_path)
+    summary["imgsz"] = imgsz
+    return summary
+
+
+def _print_eval_summary(title, summary):
+    counts = summary["counts"]
+    print(f"\n=== {title} ({counts['ok']} OK, {counts['ng']} NG · imgsz={summary.get('imgsz')}) ===")
+    for row in summary["sweep"]:
+        ok_txt = f"{row['ok_pass']}/{row['ok_total']}" if row["ok_total"] else "-"
+        ng_txt = f"{row['ng_catch']}/{row['ng_total']}" if row["ng_total"] else "-"
+        print(f"  conf={row['conf']:.2f} | OK 통과 {ok_txt:>7s} | NG 검출 {ng_txt:>7s} | F1={row['f1']:.3f} | BalAcc={row['balanced_acc']:.3f}")
+    rec = summary["recommended"]
+    if rec:
+        print(f"  추천 임계값: conf={rec['conf']:.2f} (F1={rec['f1']:.3f}, BalAcc={rec['balanced_acc']:.3f})")
+    if summary["fp_by_class_at_025"]:
+        print(f"  OK 오탐 클래스 분포 (conf>=0.25): {summary['fp_by_class_at_025']}")
+    if summary["worst_ok"]:
+        top = summary["worst_ok"][0]
+        print(f"  OK 중 최고 오탐 점수: {top['top_conf']:.3f} ({top['name']})")
+    if summary["weakest_ng"]:
+        low = summary["weakest_ng"][0]
+        print(f"  NG 중 최저 검출 점수: {low['top_conf']:.3f} ({low['name']})")
+
+
 def cmd_build(args):
+    golden_dir = None if args.golden_sim <= 0 and args.golden_val <= 0 else args.golden_dir
     report = build_dataset(
         hripcb_dir=args.hripcb,
         captures_dir=args.captures,
@@ -540,10 +909,18 @@ def cmd_build(args):
         val_mode=args.val_mode,
         seed=args.seed,
         root=ROOT,
+        camera_sim=args.camera_sim,
+        camera_sim_val=args.camera_sim_val,
+        golden_dir=golden_dir,
+        golden_sim=args.golden_sim,
+        golden_val=args.golden_val,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    print(f"\nNG 라벨 정합 미리보기 폴더: {report['previews_dir']}")
-    print("미리보기 이미지에서 초록 박스가 실제 결함 위치에 맞는지 확인한 뒤 train을 실행하세요.")
+    if report["real_ng"] > 0:
+        print(f"\nNG 라벨 정합 미리보기 폴더: {report['previews_dir']}")
+        print("미리보기 이미지에서 초록 박스가 실제 결함 위치에 맞는지 확인한 뒤 train을 실행하세요.")
+    else:
+        print("\nHRIPCB + D435i 시뮬레이션 + 골든 OK 부정샘플 데이터셋 준비 완료. 바로 train을 실행할 수 있습니다.")
 
 
 def cmd_train(args):
@@ -557,9 +934,15 @@ def cmd_train(args):
     audit = audit_dataset()
     print("데이터셋 검증:", json.dumps(audit, ensure_ascii=False))
 
-    weights = Path(args.weights).expanduser().resolve()
-    if not weights.is_file():
-        raise FileNotFoundError(f"초기 가중치를 찾지 못했습니다: {weights}")
+    weights_arg = str(args.weights)
+    weights_path = Path(weights_arg).expanduser()
+    # Allow official pretrained weights like "yolo26s.pt" to auto-download via Ultralytics.
+    if weights_path.is_file():
+        model_ref = str(weights_path.resolve())
+    elif weights_path.parent == Path(".") and weights_arg.endswith(".pt"):
+        model_ref = weights_arg
+    else:
+        raise FileNotFoundError(f"초기 가중치를 찾지 못했습니다: {weights_path.resolve()}")
 
     settings = {
         "data": str(prepare_data_yaml()),
@@ -583,8 +966,9 @@ def cmd_train(args):
         "fliplr": 0.5,
         "mosaic": 0.3,
         "close_mosaic": min(10, max(0, args.epochs // 4)),
+        "multi_scale": bool(args.multi_scale),
         "device": 0 if torch.cuda.is_available() else "cpu",
-        "workers": 0,
+        "workers": args.workers,
         "cache": False,
         "amp": torch.cuda.is_available(),
         "seed": SEED,
@@ -595,50 +979,63 @@ def cmd_train(args):
         "plots": True,
         "save": True,
     }
-    model = YOLO(str(weights))
+    if args.freeze is not None and args.freeze > 0:
+        settings["freeze"] = int(args.freeze)
+
+    model = YOLO(model_ref)
     model.train(**settings)
-    best = remember_weights(model.trainer.best, "finetune")
+    best = remember_weights(model.trainer.best, args.stage)
     print(f"\n학습 완료 · 등록된 가중치: {best}")
-    print(f"대시보드(/) 및 /line 모델 목록에서 '{args.dataset} · finetune' 을 선택해 테스트하세요.")
+    print(f"대시보드(/) 및 /line 모델 목록에서 '{args.dataset} · {args.stage}' 을 선택해 테스트하세요.")
+
+    if not args.no_eval_after:
+        try:
+            items, source_kind = load_eval_items("val", dataset=args.dataset, root=ROOT)
+            if items:
+                after = evaluate_weights_on_items(best, items, imgsz=args.imgsz)
+                _print_eval_summary(f"학습 후 ({source_kind})", after)
+                comparison = {"source": source_kind, "candidate": after}
+                baseline_path = ROOT / "runs" / "pcb" / "HRIPCB" / "finetune" / "weights" / "best.pt"
+                if baseline_path.is_file() and baseline_path.resolve() != best.resolve():
+                    before = evaluate_weights_on_items(baseline_path, items, imgsz=args.imgsz)
+                    _print_eval_summary(f"기존 기준선 ({source_kind})", before)
+                    comparison["baseline"] = before
+                report_path = best.parent.parent / "real_eval_comparison.json"
+                report_path.write_text(json.dumps(comparison, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                print(f"\nOK/NG 비교 리포트 저장: {report_path}")
+        except Exception as error:
+            print(f"\n자동 OK/NG 평가 건너뜀: {error}")
 
 
 def cmd_eval_real(args):
-    """Evaluate a trained model on real OK/NG validation crops and suggest a conf threshold."""
-    from PIL import Image
-    import torch
-    from ultralytics import YOLO
-    from pcb_line_vision import RAW_CONF, fuse
+    """Evaluate a trained model (and optional baseline) on OK/NG crops and recommend conf."""
+    items, source_kind = load_eval_items(args.source, dataset=args.dataset, captures_dir=args.captures, root=ROOT)
+    if not items:
+        raise SystemExit(f"평가할 이미지가 없습니다 (source={args.source}, dataset={args.dataset})")
 
-    out_dir = ROOT / args.dataset
-    val_imgs = sorted(p for p in (out_dir / "images" / "val").glob("real_val_*") if p.suffix.lower() in IMAGE_SUFFIXES)
-    if not val_imgs:
-        raise SystemExit(f"실촬영 val 이미지가 없습니다: {out_dir / 'images' / 'val'}")
+    candidate = evaluate_weights_on_items(args.weights, items, imgsz=args.imgsz, locate=args.locate_board)
+    _print_eval_summary(f"평가 모델 [{source_kind}]", candidate)
+    payload = {"source": source_kind, "candidate": candidate}
 
-    weights = Path(args.weights).expanduser().resolve()
-    model = YOLO(str(weights))
-    device = 0 if torch.cuda.is_available() else "cpu"
-    scores = {"OK": [], "NG": []}
-    for img_path in val_imgs:
-        lbl_path = out_dir / "labels" / "val" / f"{img_path.stem}.txt"
-        truth = "NG" if (lbl_path.is_file() and lbl_path.read_text(encoding="utf-8").strip()) else "OK"
-        result = model.predict(Image.open(img_path).convert("RGB"), conf=RAW_CONF, imgsz=args.imgsz,
-                               device=device, verbose=False, save=False)[0]
-        boxes = [{"class_id": int(b.cls[0].item()), "confidence": float(b.conf[0].item()),
-                  "xyxy": [float(v) for v in b.xyxy[0].tolist()]} for b in result.boxes]
-        top_conf = max((b["confidence"] for b in fuse([boxes])), default=0.0)
-        scores[truth].append((img_path.name, top_conf))
+    if args.baseline:
+        baseline = evaluate_weights_on_items(args.baseline, items, imgsz=args.imgsz, locate=args.locate_board)
+        _print_eval_summary(f"기준선 모델 [{source_kind}]", baseline)
+        payload["baseline"] = baseline
+        b_rec, c_rec = baseline.get("recommended"), candidate.get("recommended")
+        if b_rec and c_rec:
+            print(
+                f"\n=== Before → After 요약 ===\n"
+                f"  추천 conf: {b_rec['conf']:.2f} → {c_rec['conf']:.2f}\n"
+                f"  F1:        {b_rec['f1']:.3f} → {c_rec['f1']:.3f} ({c_rec['f1'] - b_rec['f1']:+.3f})\n"
+                f"  BalAcc:    {b_rec['balanced_acc']:.3f} → {c_rec['balanced_acc']:.3f} "
+                f"({c_rec['balanced_acc'] - b_rec['balanced_acc']:+.3f})"
+            )
 
-    print(f"실촬영 Val 평가 ({len(scores['OK'])} OK, {len(scores['NG'])} NG) · imgsz={args.imgsz}")
-    for conf in (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50):
-        ok_pass = sum(s < conf for _, s in scores["OK"])
-        ng_catch = sum(s >= conf for _, s in scores["NG"])
-        print(f"  conf={conf:.2f} -> OK 통과 {ok_pass}/{len(scores['OK'])}, NG 검출 {ng_catch}/{len(scores['NG'])}")
-    if scores["OK"]:
-        worst_ok = max(scores["OK"], key=lambda x: x[1])
-        print(f"  OK 중 최고 오탐 점수: {worst_ok[1]:.3f} ({worst_ok[0]})")
-    if scores["NG"]:
-        worst_ng = min(scores["NG"], key=lambda x: x[1])
-        print(f"  NG 중 최저 검출 점수: {worst_ng[1]:.3f} ({worst_ng[0]})")
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"\n리포트 저장: {out_path}")
 
 
 def main():
@@ -655,34 +1052,56 @@ def main():
     cap.add_argument("--hripcb", default=None, help="HRIPCB 원본 폴더 (파일명 직접 지정 시 존재 확인용)")
     cap.set_defaults(run=cmd_capture)
 
-    bld = commands.add_parser("build", help="실촬영 NG 자동 라벨링 + HRIPCB 혼합 데이터셋 생성")
+    bld = commands.add_parser("build", help="HRIPCB + D435i 시뮬레이션 + 골든 OK + 실촬영 혼합 데이터셋 생성")
     bld.add_argument("--hripcb", default=str(ROOT / "HRIPCB"), help="전체 HRIPCB 데이터셋 경로")
-    bld.add_argument("--captures", default=str(CAPTURES_DIR), help="촬영본 저장 폴더")
+    bld.add_argument("--captures", default=str(CAPTURES_DIR), help="촬영본 저장 폴더 (없어도 시뮬레이션/골든 OK로 생성 가능)")
     bld.add_argument("--dataset", default=DEFAULT_DATASET, help="생성할 데이터셋 폴더명 (기본: PCB_REAL_FT)")
     bld.add_argument("--real-repeat", type=int, default=5, help="학습셋에서 실촬영 샘플 반복 배수 (기본: 5)")
     bld.add_argument("--val-ratio", type=float, default=0.2, help="실촬영 검증셋 비율 (기본: 0.2)")
     bld.add_argument("--min-inliers", type=int, default=15, help="Homography 최소 인라이어 수 (기본: 15)")
     bld.add_argument("--val-mode", choices=["real", "mixed"], default="real",
-                     help="val 구성: real=실촬영 중심(추천), mixed=실촬영+HRIPCB val")
+                     help="val 구성: real=실촬영 중심, mixed=실촬영+HRIPCB/시뮬레이션 val")
+    bld.add_argument("--camera-sim", type=int, default=1,
+                     help="HRIPCB train 각 이미지당 생성할 D435i 열화 복제본 수 (기본: 1, 0이면 비활성)")
+    bld.add_argument("--camera-sim-val", type=int, default=1,
+                     help="mixed val에 추가할 D435i 열화 NG 검증 이미지 배수 (기본: 1)")
+    bld.add_argument("--golden-dir", default=str(GOLDEN_DIR),
+                     help="양품 기준 보드 템플릿 폴더 (기본: .pcb_lab/line/golden)")
+    bld.add_argument("--golden-sim", type=int, default=12,
+                     help="골든 보드당 학습용 D435i 열화 OK(빈 라벨) 생성 장수 (기본: 12)")
+    bld.add_argument("--golden-val", type=int, default=2,
+                     help="골든 보드당 검증용 D435i 열화 OK(빈 라벨) 생성 장수 (기본: 2)")
     bld.add_argument("--seed", type=int, default=42)
     bld.set_defaults(run=cmd_build)
 
-    trn = commands.add_parser("train", help="생성된 데이터셋으로 best.pt 기반 파인튜닝")
+    trn = commands.add_parser("train", help="생성된 데이터셋으로 best.pt(또는 yolo26s.pt) 기반 파인튜닝")
     trn.add_argument("--dataset", default=DEFAULT_DATASET, help="학습 데이터셋 폴더명 (기본: PCB_REAL_FT)")
     trn.add_argument("--weights", default=str(ROOT / "runs" / "pcb" / "HRIPCB" / "finetune" / "weights" / "best.pt"),
-                     help="초기 가중치 경로 (기본: 기존 HRIPCB best.pt)")
+                     help="초기 가중치 경로 또는 yolo26n.pt/yolo26s.pt (기본: 기존 HRIPCB best.pt)")
+    trn.add_argument("--stage", choices=["finetune", "improved"], default="finetune",
+                     help="대시보드 등록 단계 이름 (기본: finetune)")
     trn.add_argument("--epochs", type=int, default=40)
     trn.add_argument("--imgsz", type=int, default=960)
     trn.add_argument("--batch", type=int, default=8)
     trn.add_argument("--patience", type=int, default=15)
     trn.add_argument("--lr0", type=float, default=0.0005)
+    trn.add_argument("--freeze", type=int, default=0, help="앞쪽 레이어 동결 개수 (소규모 실촬영 파인튜닝 시 10 권장)")
+    trn.add_argument("--multi-scale", action="store_true", help="다중 해상도 학습 활성화")
+    trn.add_argument("--workers", type=int, default=0, help="DataLoader 워커 수 (Colab/Linux GPU는 2~4 권장)")
     trn.add_argument("--name", default="real_ft_960")
+    trn.add_argument("--no-eval-after", action="store_true", help="학습 후 자동 OK/NG 분리도 평가 생략")
     trn.set_defaults(run=cmd_train)
 
-    evl = commands.add_parser("eval-real", help="실촬영 val 이미지에서 OK/NG 임계값별 분리도 확인")
+    evl = commands.add_parser("eval-real", help="실촬영/시뮬레이션 OK·NG 분리도 평가 및 최적 conf 추천")
     evl.add_argument("--dataset", default=DEFAULT_DATASET)
+    evl.add_argument("--source", default="val",
+                     help="평가 대상: val(기본), captures(manifest 직접 평가), 또는 OK/NG 하위 폴더 경로")
+    evl.add_argument("--captures", default=str(CAPTURES_DIR), help="source=captures일 때 사용할 촬영 폴더")
     evl.add_argument("--weights", required=True, help="평가할 best.pt 경로")
+    evl.add_argument("--baseline", default=None, help="비교할 기존 best.pt 경로 (Before vs After 출력)")
     evl.add_argument("--imgsz", type=int, default=960)
+    evl.add_argument("--locate-board", action="store_true", help="전체 카메라 프레임에서 보드를 자동 크롭한 뒤 평가")
+    evl.add_argument("--out", default=None, help="JSON 리포트 저장 경로")
     evl.set_defaults(run=cmd_eval_real)
 
     args = parser.parse_args()
