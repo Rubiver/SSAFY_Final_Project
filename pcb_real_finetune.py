@@ -636,7 +636,8 @@ def build_dataset(*, hripcb_dir, captures_dir=CAPTURES_DIR, output_name=DEFAULT_
                 golden_val_count += 1
 
     # 4. Populate val split
-    use_real_val = len(real_val) > 0
+    has_real_val_ng = any(sample["boxes"] for sample in real_val)
+    use_real_val = len(real_val) > 0 and has_real_val_ng
     for idx, sample in enumerate(real_val):
         stem = f"real_val_{idx:04d}_{Path(sample['file']).stem}"
         _link_or_copy(sample["image_path"], out_dir / "images" / "val" / f"{stem}{sample['image_path'].suffix}")
