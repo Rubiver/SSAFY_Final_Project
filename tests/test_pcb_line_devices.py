@@ -745,10 +745,15 @@ class DriverTests(TestCase):
         self.assertEqual({round(x, 3) for x, *_ in moves}, {230.6})     # the X it stood on, never another
         self.assertEqual({mode for mode, *_ in sent}, {hw.DobotArm.LINEAR_MOVE})    # no joint moves at all
         self.assertAlmostEqual(arm.last["seen_x_mm"], 233.0)
+        arm.lift(240.0, 5, 50, 0)                                       # 9.4 mm off: within the 10 mm reach
         # A board too far off the line, a bin elsewhere, or a robot not on the line: no motion at all.
         count = len(sent)
         with self.assertRaisesRegex(hw.DeviceFault, "고정 X선"):
-            arm.lift(240.0, 5, 50, 0)
+            arm.lift(241.0, 5, 50, 0)                                   # 10.4 mm off
+        narrow = hw.DobotArm(self.link, {**config, "lock_reach_mm": 5.0}, self.sleep, lambda: False)
+        narrow.start()
+        with self.assertRaisesRegex(hw.DeviceFault, "±5 mm"):
+            narrow.lift(236.0, 5, 50, 0)                                # the setting narrows it again
         with self.assertRaisesRegex(hw.DeviceFault, "고정되어"):
             arm.sort(230.6, 5, 0)                                       # the reject bin is at x 60
         self.assertEqual(len(sent), count)
@@ -913,7 +918,7 @@ class DriverTests(TestCase):
         self.assertEqual(len(loaded.pairs), 5)                             # the markers are kept
         found, text = hw.robot_view(frame, loaded, lock_x=209.6)
         self.assertAlmostEqual(found["x_mm"], 230, delta=2)
-        self.assertRegex(text, r"Dobot x 2\d\d\.\d  y [-\d.]+ mm  \(locked x 209\.6: \+2\d\.\d mm")
+        self.assertRegex(text, r"Dobot x 2\d\d\.\d  y [-\d.]+ mm  \(locked x 209\.6: \+2\d\.\d mm, pick within \+-10\)")
         board, whole = FakeCamera(CONFIG["camera"], self.sleep).find_board(frame)
         plain = hw.watch_picture(frame, board, whole, [], "x")
         drawn = hw.watch_picture(frame, board, whole, [], "x", robot=(found, text), calibration=loaded)

@@ -339,12 +339,13 @@ class DobotArm(Device):
     JOINT_MOVE, LINEAR_MOVE = 1, 2
     ARRIVED_MM = 1.5
     LOCK_SLACK_MM = 0.5                            # rounding allowed on a locked X
-    LOCK_REACH_MM = 5.0                            # how far off the locked X a board may lie and still be picked
+    LOCK_REACH_MM = 10.0                           # how far off the locked X a board may lie and still be picked
 
     def __init__(self, link, config, wait, board_visible):
         super().__init__(wait)
         self.link, self.config, self.board_visible = link, config, board_visible
         self.lock_x = config.get("lock_x_mm")
+        self.lock_reach = config.get("lock_reach_mm", self.LOCK_REACH_MM)
         self.halted = False
         self.last = None
 
@@ -457,9 +458,10 @@ class DobotArm(Device):
         seen_x = x
         if self.lock_x is not None:
             # The cup stays on its line; a board slightly off it is still under the cup.
-            if not abs(x - self.lock_x) <= self.LOCK_REACH_MM:
+            if not abs(x - self.lock_x) <= self.lock_reach:
                 raise DeviceFault(f"PCB 중심이 고정 X선({self.lock_x:.1f} mm)에서 {x - self.lock_x:+.1f} mm 떨어져 있습니다. "
-                                  f"±{self.LOCK_REACH_MM:.0f} mm 안에 오도록 보드를 벨트 가운데에 놓으세요.")
+                                  f"±{self.lock_reach:g} mm 안에 오도록 보드를 흡착컵 선 위에 놓으세요 "
+                                  "(범위는 dobot.lock_reach_mm).")
             x = self.lock_x
         here = self.link.pose()[:3]
         points = [(x, y, travel), (x, y, belt), (x, y, top)]
@@ -1487,7 +1489,7 @@ def belt_colour(frame, roi):
     return [int(v) for v in colour], int(colour.max() - colour.min())
 
 
-def robot_view(frame, calibration, lock_x=None):
+def robot_view(frame, calibration, lock_x=None, reach=DobotArm.LOCK_REACH_MM):
     """The board in Dobot coordinates for the picture, or None: (dict, text). No motion."""
     if calibration is None:
         return None, "no calibration: run calibrate to see Dobot coordinates"
@@ -1497,7 +1499,7 @@ def robot_view(frame, calibration, lock_x=None):
         return None, f"Dobot coordinates unavailable: {type(error).__name__}"
     text = f"Dobot x {found['x_mm']:.1f}  y {found['y_mm']:.1f} mm"
     if lock_x is not None:
-        text += f"  (locked x {lock_x:.1f}: {found['x_mm'] - lock_x:+.1f} mm, pick within +-{DobotArm.LOCK_REACH_MM:.0f})"
+        text += f"  (locked x {lock_x:.1f}: {found['x_mm'] - lock_x:+.1f} mm, pick within +-{reach:g})"
     return found, text
 
 
@@ -1581,7 +1583,8 @@ def cmd_watch(args):
         while True:
             frame = device._frame()
             board, whole = device.find_board(frame)
-            robot = robot_view(frame, calibration, lock_x) if board is not None else None
+            reach = config["dobot"].get("lock_reach_mm", DobotArm.LOCK_REACH_MM)
+            robot = robot_view(frame, calibration, lock_x, reach) if board is not None else None
             colour, strength = belt_colour(frame, camera_config["roi"])
             wb_text = "auto" if balance == "auto" else f"{balance} K"
             camera = (f"exposure {exposure}  white balance {wb_text}" +
@@ -1778,7 +1781,8 @@ def cmd_lift(args):
         finally:
             # What the camera took for the board, before anything moves: open it if the numbers look wrong.
             import cv2
-            view = robot_view(frame, camera.calibration, config["dobot"].get("lock_x_mm")) if board else None
+            view = (robot_view(frame, camera.calibration, config["dobot"].get("lock_x_mm"),
+                               config["dobot"].get("lock_reach_mm", DobotArm.LOCK_REACH_MM)) if board else None)
             cv2.imwrite(str(picture), watch_picture(frame, board, whole, config["camera"]["roi"],
                                                     config["camera"].get("belt_axis"), robot=view,
                                                     calibration=camera.calibration))
