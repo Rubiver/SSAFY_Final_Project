@@ -153,7 +153,6 @@ class Belt:
 def follow(belt, config, stop=None):
     """Report every POLL_S and follow every answer, without waiting for one before the next report."""
     stop, boot, number = stop or Event(), uuid.uuid4().hex, 0
-    token = config["token"].encode()
     asked, trips = {}, deque(maxlen=40)            # report number -> when it was sent; round trips
     connected, answered, due, began = None, -math.inf, 0.0, time.monotonic()
     link = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -172,14 +171,14 @@ def follow(belt, config, stop=None):
                 report = {"kind": "report", **belt.status(), "boot": boot, "number": number,
                           "trip_s": trips[-1] if trips else None}
                 try:
-                    link.sendto(seal(token, report), (config["laptop"], config["port"]))
+                    link.sendto(seal(config["token"].encode(), report), (config["laptop"], config["port"]))
                 except OSError:
                     pass                           # no network yet: the next report tries again
                 due = now + (POLL_S if online else IDLE_POLL_S)
             if not select.select([link], [], [], max(0.0, due - time.monotonic()))[0]:
                 continue
             try:
-                message = unseal(token, link.recv(MAX_DATAGRAM))
+                message = unseal(config["token"].encode(), link.recv(MAX_DATAGRAM))
             except (OSError, ValueError):
                 continue
             if not message or message.get("kind") != "state" or message.get("boot") != boot:

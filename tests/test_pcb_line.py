@@ -346,20 +346,48 @@ class LineTests(TestCase):
             self.finish()
         self.assertEqual(summarize(self.line.cycles)["retries"], {"judge": 1, "pick": 1, "grip": 1})
         self.assertTrue(all(c["route"] for c in self.line.cycles))
+        self.assertEqual([e["kind"] for e in self.line.events], ["판정 실패"])      # logged, then went on
 
-    def test_unjudged_board_halts_instead_of_passing(self):
+    def test_an_unjudged_board_goes_the_defective_way_and_endless_failures_stop_the_line(self):
         self.start(ok=3)
         self.wait_for("FEED", "CAPTURE")
         release = Event()
         self.predictions.run_model.side_effect = lambda *a: (release.wait(10), fake_model(*a))[1]
         self.finish()
         release.set()
+        first = self.line.cycles[0]
+        # Three shots failed: logged, and it went the defective way, never on as good.
+        self.assertEqual((first["result"], first["note"], first["route"]), (None, "미판정", "불량함"))
+        self.assertEqual([e["kind"] for e in self.line.events[:3]], ["판정 실패", "판정 실패", "미판정"])
+        # The next board failed the same way: past five recoveries in a row the line stops.
         self.assertEqual(self.line.state, "ERROR")
-        self.assertIn("판정을 두 번 실패", self.line.message)
-        self.assertIsNone(self.line.cycles[-1]["result"])
+        self.assertIn("자동 복구를 5번 넘게 연속으로", self.line.message)
         self.assertIsNone(self.line.cycles[-1]["route"])
+        logged = (self.root / "runs/line" / self.line.run["id"] / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(logged), len(self.line.events))
+        self.assertEqual(self.line.snapshot()["events"][0], self.line.events[-1])      # newest first on the page
         with self.assertRaises(InferenceError):
             self.start(ok=1)
+
+    def test_feeding_recovers_from_late_lost_and_passing_boards(self):
+        from pcb_line import LineHalt
+        from pcb_line_devices import BoardLost, BoardPassed, FeedTimeout
+        outcomes, passes = iter([FeedTimeout("보드 없음"), BoardPassed("지나감"), BoardLost("놓침"), None]), []
+
+        def feed():
+            outcome = next(outcomes)
+            if outcome:
+                raise outcome
+        self.line.cell = SimpleNamespace(conveyor=SimpleNamespace(feed=feed, pass_on=lambda: passes.append(True)),
+                                         devices=[], calibration=None)
+        self.line.run = {"id": "20261222-000000-abcdef"}
+        self.line._feed({"pcb_id": "PCB-0001"})
+        self.assertEqual([e["kind"] for e in self.line.events], ["보드 대기", "보드 지나감", "보드 놓침"])
+        self.assertEqual(passes, [True])                                # the passing board was carried out of sight
+        self.assertEqual(self.line.recoveries, 2)                       # waiting for a board is no recovery
+        self.line.recoveries, outcomes = 5, iter([BoardLost("또 놓침")])
+        with self.assertRaisesRegex(LineHalt, "또 놓침"):
+            self.line._feed({"pcb_id": "PCB-0002"})
 
     def test_repeated_pick_failure_halts_until_reset(self):
         with patch.object(Dobot, "failure_rate", 1):

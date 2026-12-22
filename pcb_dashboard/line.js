@@ -80,7 +80,7 @@
       } else name.textContent = c.pcb_id;
       const retries = Object.values(c.retries).reduce((a, b) => a + b, 0);
       row.append(name, el("td", c.truth ? `${RESULT[c.truth]} (${c.source})` : "—"),
-        el("td", c.result ? RESULT[c.result] : "미판정", c.result && (!c.truth || c.result === c.truth) ? "" : "bad"),
+        el("td", c.result ? RESULT[c.result] : (c.note || "미판정"), c.result && (!c.truth || c.result === c.truth) ? "" : "bad"),
         el("td", tally(c.defects) || "—"),
         el("td", c.route || `중단: ${c.error}`, c.route ? "" : "bad"),
         el("td", String(retries)), el("td", num(c.position_error_mm, 2, " mm")), el("td", num(c.cycle_s, 1, "초")));
@@ -96,8 +96,9 @@
     $("message").textContent = data.message;
     $("progress").textContent = data.run ? `${data.cycles.length} / ${data.run.total}장 · 판정 기준 ${data.run.shots}장 평균 ${data.run.conf}` : "";
     document.querySelectorAll(".step").forEach((n) => n.classList.toggle("active", n.dataset.step === data.state));
-    $("count-ng").textContent = data.cycles.filter((c) => c.route === "불량함").length;
-    $("count-ok").textContent = data.cycles.filter((c) => c.route && c.route !== "불량함").length;
+    const rejected = (c) => /불량|팔레트/.test(c.route || "");
+    $("count-ng").textContent = data.cycles.filter(rejected).length;
+    $("count-ok").textContent = data.cycles.filter((c) => c.route && !rejected(c)).length;
     const blocked = data.state === "ERROR" || data.state === "ESTOP";
     const real = mode() === "hardware";
     $("hardware-fields").hidden = !real;
@@ -114,6 +115,12 @@
       item.append(el("span", d.name), el("span", d.state, /실패|비상정지|전원|점검/.test(d.state) ? "fault" : ""));
       return item;
     }) : [el("li", "시작하면 장비 상태가 표시됩니다.")]));
+    $("events").replaceChildren(...((data.events || []).length ? data.events.map((e) => {
+      const item = el("li");
+      item.title = e.message;
+      item.append(el("span", `${e.time.slice(11)} ${e.pcb_id || ""} · ${e.kind}`), el("span", e.action, /미판정|지나감/.test(e.kind) ? "fault" : ""));
+      return item;
+    }) : [el("li", "자동 복구한 문제가 없습니다.")]));
     renderFrame(data); renderMetrics(data.summary); renderCycles(data);
   }
 

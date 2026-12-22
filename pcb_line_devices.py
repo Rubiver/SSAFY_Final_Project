@@ -46,6 +46,18 @@ class DeviceFault(InferenceError):
         super().__init__(message, 503)
 
 
+class BoardLost(DeviceFault):
+    """The camera lost the board while feeding it. Nothing is broken: the line can feed again by itself."""
+
+
+class BoardPassed(BoardLost):
+    """The board went past the stop without being caught: it must be carried out of sight first."""
+
+
+class FeedTimeout(BoardLost):
+    """No board arrived in time; normally there is just none on the belt yet."""
+
+
 class BeltLapse(DeviceFault):
     """The Pi stopped the belt itself because answers came too late (a Wi-Fi gap)."""
     def __init__(self):
@@ -424,7 +436,8 @@ class DobotArm(Device):
         for axis, value in zip("xyz", (x, y, z) if box else ()):
             low, high = self.config["limits_mm"][axis]
             if not low <= value <= high:
-                raise DeviceFault(f"Dobot 허용 범위를 벗어난 목표입니다: {axis}={value:.1f} (허용 {low}~{high} mm)")
+                raise DeviceFault(f"Dobot 허용 범위를 벗어난 목표입니다: {axis}={value:.1f} "
+                                  f"(dobot.limits_mm.{axis} 허용 {low}~{high} mm)")
         from pcb_line_sim import dobot_ik
         try:
             return dobot_ik(x, y, z)
@@ -527,7 +540,7 @@ class DobotArm(Device):
         """
         travel = self.config["travel_z_mm"]
         seen = (x, y)
-        x, y, belt = self.pick_point(x, y)
+        x, y, belt = self.fixed_pick or self.pick_point(x, y)    # the line's fixed pick place, if set
         top = belt + height_mm
         here = self.link.pose()[:3]
         points = [(x, y, travel), (x, y, belt), (x, y, top)]
@@ -963,7 +976,7 @@ class Conveyor(Device):
                     return False
                 if time.monotonic() > limit:
                     self.hub.stop()
-                    raise DeviceFault(f"{self.config['feed_timeout_s']}초 동안 보드가 화면 중앙에 오지 않았습니다. "
+                    raise FeedTimeout(f"{self.config['feed_timeout_s']}초 동안 보드가 화면 중앙에 오지 않았습니다. "
                                       "보드 투입, 카메라 화면(roi), 벨트 움직임을 확인하세요.")
                 self.wait(0)
                 offset = self.camera.board_offset()
@@ -971,7 +984,7 @@ class Conveyor(Device):
                     seen, lost = 0, lost + 1
                     if last is not None and lost >= self.LOST:
                         self.hub.stop()
-                        raise DeviceFault("보드가 화면 중앙에서 멈추지 못하고 지나갔습니다. 벨트 속도를 낮추세요.")
+                        raise BoardPassed("보드가 화면 중앙에서 멈추지 못하고 지나갔습니다. 벨트 속도를 낮추세요.")
                 else:
                     lost = 0
                     first = offset if first is None else first
@@ -989,7 +1002,11 @@ class Conveyor(Device):
         self.camera.flush()
         if all(self.camera.board_offset() is None for _ in range(self.LOST)):
             # A board cut off by the image edge could hide its defect and pass as good.
-            raise DeviceFault("벨트가 멈춘 뒤 보드가 화면을 벗어났습니다. 벨트 속도를 낮추거나 roi를 넓히세요.")
+            raise BoardLost("벨트가 멈춘 뒤 보드가 화면을 벗어났습니다. 벨트 속도를 낮추거나 roi를 넓히세요.")
+
+    def settle(self):
+        """Put a board back at the stop after a failed shot: no motion while it still rests there."""
+        return self.feed()
 
     def pass_on(self):
         """Carry a good board past the camera without a measured distance: run until the camera no
@@ -2045,7 +2062,11 @@ def cmd_lift(args):
     pick = (found["x_mm"] + dx, found["y_mm"] + dy, config["dobot"]["belt_z_mm"] + dz)
     print(f"PCB 중심: 화면 ({found['center_px'][0]:.0f}, {found['center_px'][1]:.0f}) px → "
           f"카메라가 계산한 Dobot x {found['x_mm']:.1f}, y {found['y_mm']:.1f} mm")
-    print(f"흡착 위치: x {pick[0]:.1f}, y {pick[1]:.1f}, z {pick[2]:.1f} mm (보정 {dx:+.1f}, {dy:+.1f}, {dz:+.1f})")
+    if config["dobot"].get("pick_mm"):
+        pick = tuple(config["dobot"]["pick_mm"])
+        print(f"흡착 위치: 고정 위치 dobot.pick_mm x {pick[0]:.1f}, y {pick[1]:.1f}, z {pick[2]:.1f} mm (라인과 같은 자리)")
+    else:
+        print(f"흡착 위치: x {pick[0]:.1f}, y {pick[1]:.1f}, z {pick[2]:.1f} mm (보정 {dx:+.1f}, {dy:+.1f}, {dz:+.1f})")
     _confirm(f"Dobot이 이 좌표로 {'원호(MoveC)로 ' if getattr(args, 'arc', False) else ''}내려가 PCB를 흡착하고 "
              f"{args.height:g} mm 올린 뒤 {args.hold:g}초 유지하고 " +
              ("그 자리에서 놓습니다(떨어뜨림)." if args.drop else "다시 내려놓습니다."))

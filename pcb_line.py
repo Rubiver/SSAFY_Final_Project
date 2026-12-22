@@ -25,6 +25,8 @@ from pcb_line_vision import (DEFAULT_SHOTS, RAW_CONF, BoardNotFound, Calibration
 
 ROOT = Path(__file__).resolve().parent
 JUDGE_TIMEOUT = 5.0
+JUDGE_ATTEMPTS = 3         # shots of one board before it goes the defective way unjudged
+MAX_RECOVERIES = 5         # automatic recoveries in a row, without one board judged, before the line stops
 MAX_BOARDS = 100
 SPEEDS = (1, 5, 20, 1000)
 FAULTS = {"timeout": "판정 타임아웃", "pick": "Dobot 흡착 실패", "grip": "SO-ARM101 파지 실패"}
@@ -79,6 +81,7 @@ class LineController:
         self.state, self.message = "IDLE", "시작을 누르면 사이클을 실행합니다."
         self.cell = self.thread = self.run = self.current = None
         self.cycles = []
+        self.events, self.recoveries = [], 0       # automatic recoveries, shown on the page and kept on disk
         self.source = None
         self.clock, self.speed = 0.0, 1
 
@@ -141,6 +144,7 @@ class LineController:
             self.estop_event.clear()
             self.stop_event.clear()
             self.cycles, self.current, self.cell = [], None, None
+            self.events, self.recoveries = [], 0
             self.clock, self.speed = 0.0, speed
             self.run = {"id": f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}", "total": ok + ng,
                         "mode": "hardware" if real else "simulation",
@@ -271,12 +275,55 @@ class LineController:
             if self.estop_event.is_set():
                 raise EmergencyStop()
 
+    def _event(self, kind, message, action, record=None):
+        """Note what went wrong and what the line does about it: on the page and in events.jsonl."""
+        entry = {"time": datetime.now().isoformat(timespec="seconds"), "pcb_id": record and record["pcb_id"],
+                 "kind": kind, "message": message, "action": action}
+        with self.guard:
+            self.events = (self.events + [entry])[-50:]
+            self.message = f"자동 복구 · {kind}: {action}"
+        print(f"[자동 복구] {entry['time']} {entry['pcb_id'] or ''} {kind}: {message} → {action}", flush=True)
+        try:
+            with (self._directory() / "events.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _recover(self, kind, message, action, record):
+        """Log and go on, unless recoveries keep piling up with no board judged in between."""
+        self.recoveries += 1
+        self._event(kind, message, action, record)
+        if self.recoveries > MAX_RECOVERIES:
+            raise LineHalt(f"자동 복구를 {MAX_RECOVERIES}번 넘게 연속으로 했지만 판정한 보드가 없습니다. "
+                           f"마지막 문제: {kind} · {message}")
+
+    def _feed(self, record, settle=False):
+        """Bring a board to the stop, recovering from what the camera can get wrong on the way.
+        settle: put the board that is already there back at the stop (no motion if it still rests there)."""
+        from pcb_line_devices import BoardLost, BoardPassed, FeedTimeout
+        cell = self.cell
+        while True:
+            if self.stop_event.is_set():
+                raise OperatorStop()
+            self._set("FEED", f"{record['pcb_id']} {'다시 세우기' if settle else '투입'}")
+            try:
+                if (cell.conveyor.settle() if settle else cell.conveyor.feed()) is False:
+                    raise OperatorStop()
+                return
+            except FeedTimeout as error:
+                self._event("보드 대기", str(error), "벨트를 다시 돌리며 보드를 계속 기다립니다", record)
+            except BoardPassed as error:
+                self._recover("보드 지나감", str(error),
+                              "판정하지 못한 보드를 카메라 밖으로 보내고 다음 보드를 받습니다 (확인 필요)", record)
+                cell.conveyor.pass_on()
+            except BoardLost as error:
+                self._recover("보드 놓침", str(error), "다시 투입합니다", record)
+
     def _cycle(self, pool, model, record):
         cell, retries = self.cell, record["retries"]
-        self._set("FEED", f"{record['pcb_id']} 투입")
-        if cell.conveyor.feed() is False:
-            raise OperatorStop()
-        for attempt in (0, 1):
+        self._feed(record)
+        message = None
+        for attempt in range(JUDGE_ATTEMPTS):
             self._set("CAPTURE", "촬영" if not attempt else "다시 촬영")
             frames = cell.camera.burst(self.run["shots"])
             self._set("JUDGE", "YOLO 판정")
@@ -286,21 +333,31 @@ class LineController:
             except (FutureTimeout, BoardNotFound, InferenceError) as error:
                 if isinstance(error, InferenceError) and error.status not in {422, 429}:
                     raise
-                # An unjudged board must never continue as good.
-                if attempt:
-                    reason = "시간 초과" if isinstance(error, FutureTimeout) else str(error)
-                    raise LineHalt(f"판정을 두 번 실패했습니다: {reason}") from error
+                reason = "시간 초과" if isinstance(error, FutureTimeout) else str(error)
                 retries["judge"] += 1
-        record.update(result=message["result"], inspection=message)
-        self._save_frame(record, frames[0], message, model)
+                if attempt + 1 < JUDGE_ATTEMPTS:
+                    self._recover("판정 실패", reason, "보드가 멈추길 기다렸다가 다시 세우고 다시 찍습니다", record)
+                    self._wait(0.5)
+                    if hasattr(cell.conveyor, "settle"):
+                        self._feed(record, settle=True)    # no motion if the board still rests at the stop
+                else:
+                    # An unjudged board must never continue as good: it goes the defective way.
+                    self._recover("미판정", reason, "양품으로 넘기지 않고 불량 경로로 보냅니다", record)
+        if message is None:
+            record["note"] = "미판정"
+        else:
+            record.update(result=message["result"], inspection=message)
+            self._save_frame(record, frames[0], message, model)
+            self.recoveries = 0                    # a board judged: the line is fine
         with self.guard:
             self.current = record
-        if message["result"] == "NG" and getattr(cell.dobot, "manual", False):
+        verdict = message["result"] if message else "NG"
+        if verdict == "NG" and getattr(cell.dobot, "manual", False):
             self._set("DOBOT", "불량 · 작업자가 보드를 치울 때까지 기다립니다")
             cell.dobot.remove("불량")
             record["route"] = "작업자 (불량)"
             return
-        if message["result"] == "NG":
+        if verdict == "NG":
             for attempt in (0, 1):
                 self._set("DOBOT", "불량 · Dobot 흡착 분류" if not attempt else "흡착 재시도")
                 fixed = getattr(cell.dobot, "fixed_pick", None)
@@ -360,7 +417,7 @@ class LineController:
                 record = {"number": number, "pcb_id": f"PCB-{number:04d}", **board, "result": None,
                           "route": None, "retries": {"judge": 0, "pick": 0, "grip": 0},
                           "cycle_s": 0.0, "position_error_mm": None, "image_url": None, "original_url": None, "target": None,
-                          "inspection": None, "error": None}
+                          "inspection": None, "error": None, "note": None}
                 began = self.clock
                 try:
                     self._cycle(pool, model, record)
@@ -374,7 +431,7 @@ class LineController:
                     if self.run["mode"] == "hardware":
                         self.clock = time.perf_counter() - self.started
                     record["cycle_s"] = self.clock - began
-                    if record["result"] or record["error"]:
+                    if record["result"] or record["error"] or record["route"]:   # an unjudged board has a route
                         self._save_cycle(record)
                 # The delivery trip is not part of one board's cycle time.
                 self.cell.agv.deliver_if_full()
@@ -505,8 +562,8 @@ class LineController:
     def snapshot(self):
         with self.guard:
             cell = self.cell
-            brief = [{k: c[k] for k in ("number", "pcb_id", "truth", "source", "result", "route", "retries",
-                                        "cycle_s", "position_error_mm", "image_url", "original_url", "error")}
+            brief = [{k: c.get(k) for k in ("number", "pcb_id", "truth", "source", "result", "route", "retries",
+                                            "cycle_s", "position_error_mm", "image_url", "original_url", "error", "note")}
                      | {"defects": [d["class_name"] for d in (c["inspection"] or {}).get("defects", [])]}
                      for c in self.cycles]
             return {
@@ -515,6 +572,7 @@ class LineController:
                 "devices": [{"name": d.name, "state": d.state} for d in self._devices()],
                 "calibration": cell.calibration.as_dict() if cell and cell.calibration else None,
                 "current": self.current, "cycles": brief, "summary": summarize(self.cycles),
+                "events": list(reversed(self.events[-20:])),
             }
 
 

@@ -981,6 +981,10 @@ class DriverTests(TestCase):
         self.assertEqual(targets[-1], [209.7, 0.0, 100.0])               # home before the belt runs
         self.assertTrue(all(x <= 222.5 for x, _, _ in targets))
         self.assertEqual(arm.last["target_mm"], [215.5, 8.2])
+        self.dobot.targets.clear()
+        self.line.on_belt = "NG"
+        arm.lift(1.0, 2.0, 20, 0)                                         # lift tests the same fixed place
+        self.assertIn([215.5, 8.2, -15.8], self.dobot.targets)
 
     def test_dobot_lift_checks_every_point_before_moving(self):
         arm = hw.DobotArm(self.link, CONFIG["dobot"], self.sleep, lambda: False)
