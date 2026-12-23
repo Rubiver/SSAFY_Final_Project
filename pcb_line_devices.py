@@ -607,7 +607,7 @@ class DobotArm(Device):
 
         A straight line between two far points can pass so close to the base that the rear arm would
         have to lean past its limit halfway (belt to pallet at 50 mm up does). Then go round: one
-        waypoint at the larger of the two radii, between their two directions.
+        waypoint at the larger of the two radii, between their two directions, or as many as it takes.
         """
         if self._line_ok(start, end, box=box):
             return [end]
@@ -618,8 +618,37 @@ class DobotArm(Device):
             waypoint = (radius * math.cos(turn), radius * math.sin(turn), max(start[2], end[2]))
             if self._line_ok(start, waypoint, box=box) and self._line_ok(waypoint, end, box=box):
                 return [waypoint, end]
+        route = self._route_round(start, end, radius, first, last, box)
+        if route:
+            return route
         raise DeviceFault(f"({start[0]:.0f}, {start[1]:.0f}, {start[2]:.0f})에서 ({end[0]:.0f}, {end[1]:.0f}, {end[2]:.0f})까지 "
-                          "Dobot이 따라갈 수 있는 경로가 없습니다. 팔레트 위치나 travel_z_mm을 확인하세요.")
+                          "Dobot이 따라갈 수 있는 경로가 없습니다. 팔레트 위치, 돌아갈 위치(rest_mm 또는 시작 자세)나 "
+                          "travel_z_mm을 확인하세요.")
+
+    def _route_round(self, start, end, radius, first, last, box, step_deg=8.0):
+        """The way round through several waypoints, fewest legs first and then the shortest; None if
+        there is none. Needed for a wide turn, such as from the pallet to a rest pose across the belt.
+        Waypoints lie on the arc between the two directions, pulled in where it passes lock_x_mm."""
+        count = max(2, math.ceil(abs(math.degrees(last - first)) / step_deg))
+        height = max(start[2], end[2])
+        points = [start]
+        for i in range(1, count):
+            turn = first + (last - first) * i / count
+            reach = radius
+            if self.lock_x is not None and reach * math.cos(turn) > self.lock_x:
+                reach = self.lock_x / math.cos(turn)
+            points.append((reach * math.cos(turn), reach * math.sin(turn), height))
+        points.append(end)
+        best = {0: (0, 0.0, [])}                   # point index: legs, length, the way there
+        for i in range(len(points) - 1):           # always onwards round the arc, never back
+            if i not in best:
+                continue
+            legs, length, way = best[i]
+            for j in range(i + 1, len(points)):
+                cost = (legs + 1, length + math.dist(points[i], points[j]))
+                if (j not in best or cost < best[j][:2]) and self._line_ok(points[i], points[j], box=box):
+                    best[j] = (*cost, way + [points[j]])
+        return best[len(points) - 1][2] if len(points) - 1 in best else None
 
     def pick_point(self, x, y):
         """Where the cup goes for a board whose centre the camera put at x, y: plus pick_offset_mm,

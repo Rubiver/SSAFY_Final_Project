@@ -988,6 +988,30 @@ class DriverTests(TestCase):
         arm.lift(1.0, 2.0, 20, 0)                                         # lift tests the same fixed place
         self.assertIn([215.5, 8.2, -15.8], self.dobot.targets)
 
+    def test_a_rest_pose_across_the_belt_is_reached_through_several_waypoints(self):
+        # Reported from the cell: started at (139, 153, 101), 139 degrees round the base from the pallet.
+        from pcb_line_sim import dobot_ik
+        home = [139.0, 153.0, 101.0]
+        for lock in (215.5, 222.0):
+            self.dobot.position, self.dobot.pick_z, self.line.on_belt = list(home), -15, "NG"
+            self.dobot.targets.clear()
+            config = {**CONFIG["dobot"], "lock_x_mm": lock, "belt_z_mm": -11.2, "travel_z_mm": 20.0,
+                      "limits_mm": {"x": [-20, 222], "y": [-240, 100], "z": [-45, 60]}, "pick_mm": [215.5, 8.2, -15.8],
+                      "pallet_mm": [-6.13, -227.07, -42.34], "pallet_thickness_mm": 4, "pallet_capacity": 5}
+            arm = hw.DobotArm(self.link, config, self.sleep, lambda: self.line.on_belt is not None)
+            arm.start()
+            with patch.object(Line, "pose", property(lambda line: (215.5, 8.2, 0))):
+                self.assertTrue(arm.stack(0, 0))
+            legs = [home] + self.dobot.targets
+            self.assertEqual(legs[-1], home)
+            for a, b in zip(legs, legs[1:]):
+                for i in range(101):
+                    point = [u + (v - u) * i / 100 for u, v in zip(a, b)]
+                    dobot_ik(*point)                                     # ValueError past a joint limit
+                    self.assertLessEqual(point[0], lock + .5)
+        with self.assertRaisesRegex(hw.DeviceFault, "rest_mm"):          # too close to the base at this height
+            arm._route((-6.13, -227.07, 34.2), (100.0, 100.0, 101.0), box=False)
+
     def test_dobot_lift_checks_every_point_before_moving(self):
         arm = hw.DobotArm(self.link, CONFIG["dobot"], self.sleep, lambda: False)
         arm.start()
