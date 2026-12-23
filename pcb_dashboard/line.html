@@ -52,7 +52,7 @@
         <div class="modes" role="radiogroup" aria-label="실행 모드"><label><input type="radio" name="mode" value="simulation" checked> 시뮬레이션</label><label><input type="radio" name="mode" value="hardware"> 실제 장비</label></div>
         <div id="hardware-fields" hidden>
           <label>검사할 보드 수<input id="count" type="number" min="1" max="100" value="10"></label>
-          <label class="check"><input id="area" type="checkbox"> 로봇 작업 반경과 TurtleBot3 적재함이 비어 있고, 물리 비상정지에 손이 닿습니다.</label>
+          <label class="check"><input id="area" type="checkbox"> 로봇 작업 반경과 TurtleBot3 적재함이 비어 있고, 물리 비상정지에 손이 닿습니다. (시작하면 Dobot이 원점 복귀를 하며 크게 회전합니다)</label>
           <p id="hardware-problem" class="upload-error"></p>
         </div>
         <div class="fields" id="simulation-fields">

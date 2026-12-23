@@ -150,6 +150,7 @@ class FakeDobot(FakeSerial):
         self.arc_speed, self.arcs, self.targets = None, [], []
         self.pick_z = -19                           # the cup reaches the board at or below this height
         self.alarm, self.frozen, self.log = b"\0" * 16, False, []
+        self.home, self.homed_from = [209.7, 0.0, 100.0], []     # where homing ends, where each one began
 
     def handle(self, data):
         assert data[:2] == b"\xaa\xaa" and data[2] == len(data) - 4, data
@@ -166,6 +167,12 @@ class FakeDobot(FakeSerial):
         elif command == 21:
             assert ctrl == 1
             self.alarm = b"\0" * 16
+        elif command == 31:
+            assert ctrl == 3 and len(params) == 4
+            self.homed_from.append(list(self.position))
+            self.index += 1
+            self.moving_to = list(self.home)
+            reply = struct.pack("<Q", self.index)
         elif command == 60:
             assert ctrl == 1 and len(params) == 12
             self.tool = struct.unpack("<3f", params)
@@ -1012,6 +1019,28 @@ class DriverTests(TestCase):
         with self.assertRaisesRegex(hw.DeviceFault, "rest_mm"):          # too close to the base at this height
             arm._route((-6.13, -227.07, 34.2), (100.0, 100.0, 101.0), box=False)
 
+    def test_homing_rises_first_when_the_arm_is_low_and_refuses_when_it_cannot(self):
+        config = {**CONFIG["dobot"], "lock_x_mm": 215.0, "travel_z_mm": 30.0}
+        arm = hw.DobotArm(self.link, config, self.sleep, lambda: False)
+        # Stopped low, and past the camera limit by a base angle that is wrong before homing.
+        self.dobot.position = [225.0, 5.0, -37.0]
+        arm.home()
+        self.assertEqual(self.dobot.targets, [[225.0, 5.0, 30.0]])       # straight up, nothing else
+        self.assertEqual(self.dobot.homed_from, [[225.0, 5.0, 30.0]])
+        arm.start()
+        self.assertEqual([round(v, 1) for v in arm.rest], self.dobot.home)
+        self.dobot.targets.clear()
+        arm.home()                                                        # high already: homing at once
+        self.assertEqual((self.dobot.targets, len(self.dobot.homed_from)), ([], 2))
+        # Folded so far in that it cannot rise, or an alarm left: no motion at all.
+        self.dobot.position = [150.0, 0.0, -10.0]
+        with self.assertRaisesRegex(hw.DeviceFault, "손으로 들어 올린 뒤"):
+            arm.home()
+        self.dobot.position, self.dobot.alarm = [200.0, 0.0, 50.0], b"\x01" + b"\0" * 15
+        with self.assertRaisesRegex(hw.DeviceFault, "알람"):
+            arm.home()
+        self.assertEqual((self.dobot.targets, len(self.dobot.homed_from)), ([], 2))
+
     def test_dobot_lift_checks_every_point_before_moving(self):
         arm = hw.DobotArm(self.link, CONFIG["dobot"], self.sleep, lambda: False)
         arm.start()
@@ -1569,12 +1598,39 @@ class HardwareLineTests(TestCase):
         self.wait_for(lambda: self.line.state == "PALLET", 40)
         self.assertEqual(len(self.line.cycles), 1)                       # waits after the cycle it was in
         self.assertFalse(self.motor.running)
-        self.assertEqual(self.dobot.targets, [])                         # nothing was stacked
+        self.assertEqual(self.dobot.targets, [[200.0, 0.0, 30.0]])       # the rise before homing: nothing was stacked
         self.assertEqual(post("/api/pallet/empty")["emptied"], 5)
         self.finish()
         self.assertEqual(self.line.state, "IDLE")
         self.assertEqual([c["route"] for c in self.line.cycles], ["컨베이어 끝단"] * 3)
         self.assertEqual([e["kind"] for e in self.line.events], ["팔레트 가득", "팔레트 비움"])
+
+    def test_every_start_homes_the_dobot_before_the_belt_runs(self):
+        self.config["arm"]["enabled"] = self.config["agv"]["enabled"] = False
+        self.config["dobot"].update(reject_bin_mm=[None] * 3, pallet_mm=[60, -200, -24], pallet_thickness_mm=4)
+        self.config["conveyor"].update(release_mm=None, speed_mm_s=None)
+        elsewhere = [139.0, 153.0, 101.0]                                # moved by hand since the last run
+        for run in (1, 2):
+            self.dobot.position = list(elsewhere)
+            self.start(["NG"])
+            self.finish()
+            self.assertEqual(self.line.state, "IDLE", self.line.message)
+            self.assertEqual(self.dobot.homed_from, [elsewhere] * run)
+            self.assertEqual(self.dobot.targets[-1], self.dobot.home)     # back to home, not to where it was
+        # An emergency stop during homing: no belt, and the next start homes again.
+        belt = len(self.motor.log)
+        self.dobot.frozen, self.dobot.position = True, list(elsewhere)
+        self.start(["OK"])
+        self.wait_for(lambda: len(self.dobot.homed_from) == 3, 40)
+        self.line.estop()
+        self.finish()
+        self.assertEqual((self.line.state, self.dobot.running), ("ESTOP", False))
+        self.assertEqual((self.dobot.position, len(self.motor.log)), (elsewhere, belt))
+        self.dobot.frozen = False
+        self.line.reset()
+        self.start(["OK"])
+        self.finish()
+        self.assertEqual((self.line.state, len(self.dobot.homed_from)), ("IDLE", 4))
 
     def test_stopping_while_the_pallet_waits(self):
         self.config["dobot"].update(reject_bin_mm=[None] * 3, pallet_mm=[60, -200, -24], pallet_thickness_mm=4,
@@ -1616,9 +1672,9 @@ class HardwareLineTests(TestCase):
         self.finish()
         self.assertEqual(self.line.snapshot()["state"], "IDLE")
         self.assertEqual([c["route"] for c in self.line.cycles], ["팔레트 1/5", "컨베이어 끝단"])
-        # The emulator starts low (z 10), so it rises first; from home it would go straight down.
+        # The emulator starts low (z 10), so it rises before homing; from home it goes straight down.
         self.assertEqual(self.dobot.targets[:2], [[200.0, 0.0, 30.0], [230, 5, -20]])
-        self.assertEqual(self.dobot.targets[-1], [200.0, 0.0, 10.0])     # back where it started
+        self.assertEqual(self.dobot.targets[-1], [209.7, 0.0, 100.0])    # back to home
 
     def test_good_and_bad_boards_with_one_failed_pick(self):
         self.world.pick_failures = 1

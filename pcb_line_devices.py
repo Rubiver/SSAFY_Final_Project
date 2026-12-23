@@ -395,6 +395,7 @@ class DobotArm(Device):
     name = "Dobot Magician"
     JOINT_MOVE, LINEAR_MOVE = 1, 2
     ARRIVED_MM = 1.5
+    HOMING_S = 60.0
     LOCK_SLACK_MM = 0.5                            # rounding allowed on a locked X
     CARRY_MM = 50.0                                # a held board crosses this high above the belt
     RELEASE_GAP_MM = 1.0                           # a board is let go this far above the stack
@@ -448,6 +449,10 @@ class DobotArm(Device):
         self._check(x, y, z, box=box)
         if self.lock_x is not None:
             mode = self.LINEAR_MOVE                # a straight line keeps X; a joint move would not
+        self._travel(x, y, z, mode)
+
+    def _travel(self, x, y, z, mode):
+        """Send one checked move and wait until the arm is there."""
         with self.link.lock:
             if self.halted:
                 raise DeviceFault("정지 상태에서는 Dobot을 움직일 수 없습니다.")
@@ -473,11 +478,58 @@ class DobotArm(Device):
             self._move(x, y, travel, self.LINEAR_MOVE)
         self._move(bin_x, bin_y, travel, self.JOINT_MOVE)
 
-    def start(self):
-        """Ready the motion queue at the configured speed, without moving."""
+    def home(self):
+        """Homing before a run: the base angle is only right after it, and so is every coordinate.
+
+        An arm left low (an emergency stop at the belt or the pallet) rises straight up first, so that
+        the big turn does not sweep boards away. The base angle may be wrong here, which turns X and Y
+        but not a vertical move; so the X limit and limits_mm are not asked, only the joints.
+        """
+        self._no_alarms()
+        self._open_queue()
+        x, y, z = self.link.pose()[:3]
+        travel = self.config["travel_z_mm"]
+        if z < travel - self.ARRIVED_MM:
+            from pcb_line_sim import dobot_ik
+            try:
+                for i in range(21):
+                    dobot_ik(x, y, z + (travel - z) * i / 20)
+            except ValueError as error:
+                raise DeviceFault(f"원점 복귀 전에 팔을 z={z:.0f}에서 {travel:.0f} mm까지 수직으로 올릴 수 없습니다({error}). "
+                                  "팔을 손으로 들어 올린 뒤 다시 시작하세요.") from error
+            self.state = "상승"
+            self._travel(x, y, travel, self.LINEAR_MOVE)
+        self.homing()
+
+    def homing(self):
+        """Dobot's own homing: a big turn. Returns when the arm stands still."""
+        self.state = "원점 복귀"
+        with self.link.lock:
+            if self.halted:
+                raise DeviceFault("정지 상태에서는 Dobot을 움직일 수 없습니다.")
+            index = self.link.queue(31, bytes(4))
+        limit, before = time.monotonic() + self.HOMING_S, None
+        while True:
+            self.wait(0.2)
+            alarms = self.link.alarms()
+            if alarms:
+                raise DeviceFault(f"원점 복귀 중 Dobot 알람 발생: 코드 {', '.join(f'0x{a:02X}' for a in alarms)}")
+            now = self.link.pose()[:3]
+            if self.link.queue_index() >= index and before and math.dist(now, before) < 0.5:
+                break
+            if time.monotonic() > limit:
+                raise DeviceFault(f"원점 복귀가 {self.HOMING_S:.0f}초 안에 끝나지 않았습니다.")
+            before = now
+        self.state = "대기"
+
+    def _no_alarms(self):
         alarms = self.link.alarms()
         if alarms:
             raise DeviceFault(f"Dobot 알람이 남아 있습니다: {alarms}. 원인을 확인하고 복구한 뒤 시작하세요.")
+
+    def start(self):
+        """Ready the motion queue at the configured speed, without moving."""
+        self._no_alarms()
         if self.lock_x is not None:
             x = self.link.pose()[0]
             if x > self.lock_x + self.ARRIVED_MM:
@@ -488,6 +540,9 @@ class DobotArm(Device):
                 self.lock_x = x                    # on the line after homing: not even a millimetre along X
         if self.rest is None:
             self.rest = tuple(self.link.pose()[:3])    # home, normally: back here before the belt runs
+        self._open_queue()
+
+    def _open_queue(self):
         ratio = float(self.config["speed_percent"])
         self.link.call(83, self.link.WRITE, struct.pack("<2f", ratio, ratio))
         # Arcs have their own speed: 2 mm/s per percent (40 mm/s at 20 %), the same in acceleration.
@@ -1648,7 +1703,9 @@ class HardwareCell:
         return device
 
     def prepare(self):
-        """First motion of a run, one robot at a time."""
+        """First motion of a run, one robot at a time; the Dobot is homed first, every time."""
+        if isinstance(self.dobot, DobotArm):
+            self.dobot.home()
         for device in self.devices:
             if hasattr(device, "prepare"):
                 device.prepare()
@@ -2047,12 +2104,7 @@ def cmd_home(args):
     def run():
         link.clear_alarms()
         link.start_queue()
-        index = link.queue(31, bytes(4))
-        limit = time.monotonic() + 60
-        while link.queue_index() < index:
-            if time.monotonic() > limit:
-                raise DeviceFault("원점 복귀가 60초 안에 끝나지 않았습니다.")
-            time.sleep(0.2)
+        arm.homing()
     _guarded([arm], run)
     link.serial.close()
     print("원점 복귀 완료")

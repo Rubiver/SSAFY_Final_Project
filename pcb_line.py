@@ -495,7 +495,7 @@ class LineController:
             self._warm_up(model)
             self._wait(0)                            # an emergency stop during loading still counts
             if hasattr(self.cell, "prepare"):
-                self._set("PREPARE", "장비를 시작 위치로 옮기는 중입니다.")
+                self._set("PREPARE", "장비를 시작 위치로 옮기는 중입니다. Dobot은 먼저 원점 복귀를 하며 크게 회전합니다.")
                 self.cell.prepare()
             number = 0
             while board := self.cell.next_board():
