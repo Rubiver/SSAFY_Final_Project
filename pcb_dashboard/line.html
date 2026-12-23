@@ -62,7 +62,7 @@
         </div>
         <div class="fields"><label>판정 기준 conf<input id="conf" type="number" min="0.05" max="0.95" step="0.01" inputmode="decimal"></label></div>
         <p class="hint" id="conf-hint">비워 두면 기본값(use-model로 저장한 값)을 씁니다. 높이면 오탐(양품→불량)이 줄고, 낮추면 미탐(불량→양품)이 줄어듭니다.</p>
-        <div class="buttons"><button id="start" class="primary-button" type="submit">시작</button><button id="stop" type="button">사이클 후 정지</button><button id="reset" type="button">복구</button><button id="empty-pallet" type="button" hidden>팔레트 비움</button></div>
+        <div class="buttons"><button id="start" class="primary-button" type="submit">시작</button><button id="stop" type="button">사이클 후 정지</button><button id="reset" type="button">복구</button><button id="empty-pallet" type="button" hidden>팔레트 비움</button><button id="fill-pallet" type="button" hidden title="실제로 쌓지 않고 적재 수만 최대로: 반출 대기와 자동 재시작 시험용">가득 채우기 (시험)</button></div>
         <p id="error" class="upload-error" role="alert"></p>
         <p id="render-error" class="upload-error"></p>
         <div id="faults"><h3>예외 넣기</h3>

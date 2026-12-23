@@ -158,6 +158,26 @@ class LineController:
         print(f"[팔레트] {datetime.now().isoformat(timespec='seconds')} 비움 ({before}장 반출)", flush=True)
         return {**self.pallet(), "emptied": before}
 
+    def fill_pallet(self):
+        """Test aid (POST /api/pallet/fill): call the pallet full without stacking five boards, to try
+        the wait and the hand-over. The real pallet stays empty, so the Dobot cannot run into a stack."""
+        if self.state == "DOBOT":
+            raise InferenceError("Dobot이 불량품을 팔레트로 옮기는 중입니다. 끝난 뒤 다시 시도하세요.", 409)
+        before = self.pallet()
+        if not before["enabled"]:
+            raise InferenceError("pcb_line_devices.json에 dobot.pallet_mm이 없어 팔레트를 쓰지 않습니다.", 409)
+        capacity = before["capacity"]
+        arm = getattr(self.cell, "dobot", None)
+        if arm is not None and hasattr(arm, "pallet_count"):
+            arm.pallet_count = capacity            # the running line waits after this cycle
+            arm._save_pallet()
+        else:
+            self._pallet_file().parent.mkdir(parents=True, exist_ok=True)
+            self._pallet_file().write_text(json.dumps({"count": capacity}), encoding="utf-8")
+        print(f"[팔레트] {datetime.now().isoformat(timespec='seconds')} 시험용 가득 채우기 "
+              f"({before['count']} → {capacity}장, 실제 보드 없음)", flush=True)
+        return {**self.pallet(), "filled_from": before["count"]}
+
     def _await_pallet(self, record):
         """A full pallet: keep the belt and the Dobot still until the transport empties it."""
         arm = self.cell.dobot
