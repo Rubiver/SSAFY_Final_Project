@@ -432,6 +432,6 @@ TurtleBot3는 기본적으로 제자리에 서서 적재만 받고, `/pcb_line/l
 
 ## 파일
 
-- `pcb_line.py` 통합 컨트롤러와 명령 · `pcb_line_vision.py` 위치 검출·판정·좌표 변환 · `pcb_line_sim.py` 가상 셀 · `pcb_line_devices.py` 실제 장비 드라이버 · `pcb_belt_rpi.py` 라즈베리파이 벨트 프로그램
-- `pcb_dashboard/line.*`, `cell.js` 화면 · `tests/test_pcb_line.py`, `tests/test_pcb_line_devices.py` 테스트
+- `pcb_line.py` 통합 컨트롤러와 명령 · `pcb_line_vision.py` 위치 검출·판정·좌표 변환 · `pcb_line_sim.py` 가상 셀 · `pcb_line_devices.py` 실제 장비 드라이버 · `pcb_belt_rpi.py` 라즈베리파이 벨트 프로그램 · `pcb_real_finetune.py` D435i 실촬영 수집·자동 라벨링·파인튜닝
+- `pcb_dashboard/line.*`, `cell.js` 화면 · `tests/test_pcb_line.py`, `tests/test_pcb_line_devices.py`, `tests/test_pcb_real_finetune.py` 테스트
 - `.pcb_lab/line/` 양품 이미지, 판정 기준, 캘리브레이션 · `runs/line/<실행ID>/` 프레임과 사이클 기록
