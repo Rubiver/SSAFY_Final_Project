@@ -244,6 +244,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if self._remote_refused(route):
             return
         line_commands = {"/api/pallet/empty": lambda payload: self.server.line.empty_pallet(),
+                         "/api/pallet/fill": lambda payload: self.server.line.fill_pallet(),
                          "/api/line/start": self.server.line.start,
                          "/api/line/stop": lambda payload: self.server.line.stop(),
                          "/api/line/estop": lambda payload: self.server.line.estop(),
@@ -255,11 +256,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             # Read first: closing with unread data resets the connection and loses the answer.
             length = int(self.headers.get("Content-Length", "0"))
-            if route == "/api/pallet/empty" and length == 0:
+            if route in {"/api/pallet/empty", "/api/pallet/fill"} and length == 0:
                 origin = self.headers.get("Origin")       # another web page may not empty it
                 if origin and origin != "http://" + self.headers.get("Host", ""):
                     raise InferenceError("같은 대시보드 페이지에서 요청하세요.", 403)
-                self.respond(json.dumps(self.server.line.empty_pallet(), ensure_ascii=False).encode(),
+                answer = line_commands[route]({})
+                self.respond(json.dumps(answer, ensure_ascii=False).encode(),
                              "application/json; charset=utf-8")
                 return
             if not 0 < length <= MAX_REQUEST_BYTES:

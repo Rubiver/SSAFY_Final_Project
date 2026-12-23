@@ -132,6 +132,17 @@ class PalletTopicTests(unittest.TestCase):
         self.assertTrue(self.node.destroyed)
         self.assertFalse(self.ros.running)
 
+    def test_filling_for_a_test_while_idle_is_published_and_needs_a_pallet(self):
+        from pcb_inference import InferenceError
+        answer = self.line.fill_pallet()
+        self.assertEqual((answer["filled_from"], answer["count"], answer["full"]), (4, 5, True))
+        self.assertEqual(json.loads(self.pallet.read_text())["count"], 5)     # the next start waits at once
+        self.topics.publish()
+        self.assertEqual((self.sent("count")[-1], self.sent("full")[-1]), (5, True))
+        (self.root / "pcb_line_devices.json").write_text(json.dumps({"dobot": {}}))
+        with self.assertRaisesRegex(InferenceError, "pallet_mm"):
+            self.line.fill_pallet()
+
     def test_without_ros_sourced_the_error_says_what_to_do(self):
         real = sys.modules.get("rclpy")
         sys.modules["rclpy"] = None

@@ -105,6 +105,8 @@
     $("count-ng").classList.toggle("full", Boolean(pallet.full));
     $("empty-pallet").hidden = !pallet.enabled;
     $("empty-pallet").disabled = !pallet.count || data.state === "DOBOT";
+    $("fill-pallet").hidden = !pallet.enabled;
+    $("fill-pallet").disabled = Boolean(pallet.full) || data.state === "DOBOT";
     $("count-ok").textContent = data.cycles.filter((c) => c.route && !rejected(c)).length;
     const blocked = data.state === "ERROR" || data.state === "ESTOP";
     const real = mode() === "hardware";
@@ -179,6 +181,9 @@
   $("reset").addEventListener("click", () => command("/api/line/reset"));
   $("empty-pallet").addEventListener("click", () => {
     if (confirm("팔레트의 불량 PCB를 모두 치웠나요? 적재 수를 0으로 되돌립니다.")) command("/api/pallet/empty", {}).then(() => call("/api/line").catch(() => {}));
+  });
+  $("fill-pallet").addEventListener("click", () => {
+    if (confirm("시험용: 실제로 쌓지 않고 팔레트 적재 수를 최대로 만듭니다. 라인이 돌고 있으면 이번 사이클 뒤 반출 대기로 멈춥니다.")) command("/api/pallet/fill", {}).then(() => call("/api/line").catch(() => {}));
   });
   $("follow").addEventListener("click", () => {selected = null; render(latest);});
   [...document.querySelectorAll("[name=mode]"), $("area")].forEach((n) => n.addEventListener("change", () => latest && render(latest)));

@@ -136,6 +136,7 @@ Dobot이 불량 PCB를 팔레트에 쌓고, `dobot.pallet_capacity`(기본 5)장
 |---|---|
 | `GET /api/pallet` | `{"enabled": true, "count": 5, "capacity": 5, "full": true, "waiting": true, "line_state": "PALLET", "updated_at": "..."}`. `full`이 true면 반출 시작 |
 | `POST /api/pallet/empty` | 팔레트를 비웠다고 알림(본문 없어도 됨). 적재 수가 0이 되고, 기다리던 라인이 이어서 동작. Dobot이 옮기는 중(`DOBOT`)에는 409 |
+| `POST /api/pallet/fill` | **시험용, 노트북에서만.** 실제로 쌓지 않고 적재 수만 최대로 만듦. 라인이 돌고 있으면 이번 사이클 뒤 반출 대기로 멈추고, 멈춰 있으면 다음 시작 때 바로 대기. 웹 `/line`의 **가득 채우기 (시험)** 버튼과 같음 |
 
 다른 컴퓨터에서 접속하려면 서버를 `python pcb_dashboard.py serve --host 0.0.0.0`으로 켭니다. 다른 컴퓨터에는 이 두 API만 열리고, 시작·정지·비상정지 같은 나머지 API와 웹 페이지는 노트북에서만 됩니다. 노트북 방화벽에서 `8765/tcp`를 열어야 할 수 있습니다(`sudo ufw allow 8765/tcp`).
 
