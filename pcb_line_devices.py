@@ -2351,20 +2351,6 @@ def stop_overrun(fed, rest, size):
             "overrun_s": overrun / abs(speed), "confirm_s": fed["confirm_s"]}
 
 
-def mm_per_px(config, root):
-    """Scale of the belt along its travel at the stop point, or None without a usable calibration."""
-    shape, axis = (config["height"], config["width"]), "xy".index(config["belt_axis"])
-    try:
-        calibration = Calibration.load(state_dir(root) / "calibration.json")
-    except (InferenceError, OSError, ValueError, KeyError):
-        return None
-    if calibration is None:
-        return None
-    at = [stop_point(config["roi"], shape, 0), stop_point(config["roi"], shape, 1)]
-    ends = [[v + (step if i == axis else 0) for i, v in enumerate(at)] for step in (-50, 50)]
-    return math.dist(*(calibration.to_mm(end) for end in ends)) / 100
-
-
 def save_overruns(rows, delay_ms, scale, root):
     """Append the runs to stop_test.csv and print their summary."""
     if not rows:
@@ -2392,7 +2378,7 @@ def save_overruns(rows, delay_ms, scale, root):
     if trips:
         print(f"Wi-Fi 왕복: 평균 {sum(trips) / len(trips) * 1000:.0f} ms, 최대 {max(trips) * 1000:.0f} ms")
     if scale is None:
-        print("mm로 보려면 카메라 보정(calibrate)이 필요합니다.")
+        print("mm로도 보려면 보드(초록 부분)의 긴 변을 자로 재어 --board-mm 72.3 처럼 적으세요.")
     print(f"저장: {path}")
 
 
@@ -2403,7 +2389,10 @@ def cmd_motion(args):
         raise SystemExit("--stop-delay는 --stop-only와 함께 쓰세요.")
     if not 0 <= delay_ms <= 500:
         raise SystemExit("--stop-delay는 0~500 ms여야 합니다.")
-    rows, scale = [], None
+    board_mm = getattr(args, "board_mm", None)
+    if board_mm is not None and not 10 <= board_mm <= 500:
+        raise SystemExit("--board-mm는 10~500 mm여야 합니다.")
+    rows, scales = [], []
     if args.command == "belt":
         # The belt is tried before the robots are measured; without discharge it needs no distances.
         config = load_config(only=("conveyor", "camera"),
@@ -2426,7 +2415,6 @@ def cmd_motion(args):
             belt = Conveyor(BeltHub(config["conveyor"]), camera, config["conveyor"], time.sleep)
             devices, first = [belt], belt.prepare
             belt.stop_delay_s = delay_ms / 1000
-            scale = mm_per_px(config["camera"], ROOT) if stop_only else None
 
             def action():
                 belt.hub.trips.clear()
@@ -2447,6 +2435,11 @@ def cmd_motion(args):
                     trips = list(belt.hub.trips)
                     rows.append({**run, "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                  "trip_s": sum(trips) / len(trips) if trips else None})
+                    board = camera.find_board(camera.latest)[0] if board_mm else None
+                    # The board itself is the ruler: a robot calibration may be off by a factor on the belt.
+                    scale = board_mm / max(board.size) if board else None
+                    if scale:
+                        scales.append(scale)
                     print(f"정지 명령 뒤 밀린 거리: {run['overrun_px']:+.0f}px"
                           + ("" if scale is None else f" ({run['overrun_px'] * scale:+.1f}mm)")
                           + f", 멈출 때까지 {run['overrun_s'] * 1000:.0f} ms")
@@ -2473,7 +2466,7 @@ def cmd_motion(args):
         _guarded(devices, run)
     finally:
         if stop_only:
-            save_overruns(rows, delay_ms, scale, ROOT)     # also the runs before a Ctrl+C or a fault
+            save_overruns(rows, delay_ms, sorted(scales)[len(scales) // 2] if scales else None, ROOT)     # also the runs before a Ctrl+C or a fault
     print(f"성공 {sum(results)}/{len(results)}회")
 
 
@@ -2505,6 +2498,8 @@ def main():
                               help="화면 중앙에서 멈추기만 하고 배출하지 않음 (release_mm, speed_mm_s 없이 시험)")
             item.add_argument("--stop-delay", type=float, default=0.0, metavar="MS",
                               help="정지 명령을 일부러 이만큼 늦게 보냄 (0~500 ms, --stop-only 전용). 느린 통신의 밀림을 재현")
+            item.add_argument("--board-mm", type=float, metavar="MM",
+                              help="보드(초록 부분) 긴 변의 실제 길이. 밀린 거리를 mm로도 표시")
             item.add_argument("--trace", action="store_true",
                               help="프레임마다 보드 위치, 잘림 여부(whole), offset을 출력")
         item.set_defaults(run=cmd_motion)

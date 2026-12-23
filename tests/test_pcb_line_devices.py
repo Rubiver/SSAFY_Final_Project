@@ -466,6 +466,11 @@ class DriverTests(TestCase):
             def flush(self):
                 pass
 
+            latest = None
+
+            def find_board(self, frame):
+                return SimpleNamespace(size=(500, 660)), True      # px
+
             def board_offset(self):
                 time.sleep(.01)
                 return .2 - motor.travel()                         # arrives from the right
@@ -482,13 +487,15 @@ class DriverTests(TestCase):
                 with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), \
                      patch.object(hw, "RealSense", Camera), patch("builtins.input", return_value="yes"), \
                      patch.object(hw, "ROOT", Path(temp)), patch.object(hw, "BeltHub", Hub), redirect_stdout(output):
-                    hw.cmd_motion(SimpleNamespace(command="belt", repeat=1, stop_only=True, stop_delay=delay))
+                    hw.cmd_motion(SimpleNamespace(command="belt", repeat=1, stop_only=True, stop_delay=delay,
+                                                  board_mm=72.6))
                 hubs.pop().close()                                 # the command leaves this to its exit
                 self.assertIn(f"1회 · 일부러 늦춘 시간 {delay} ms", output.getvalue())
             header, *rows = (hw.state_dir(temp) / "stop_test.csv").read_text(encoding="utf-8").splitlines()
         rows = [dict(zip(header.split(","), row.split(","))) for row in rows]
         for delay, row in zip((0, 190), rows):
             self.assertEqual(float(row["stop_delay_ms"]), delay)
+            self.assertAlmostEqual(float(row["mm_per_px"]), .11)   # the board is the ruler
             means[delay] = float(row["overrun_px"])
             # Forward along the travel, although the offset falls: one way over the Wi-Fi plus the delay.
             self.assertAlmostEqual(means[delay] / (speed * width), one_way + delay / 1000, delta=.05)
@@ -502,7 +509,8 @@ class DriverTests(TestCase):
         self.assertIsNone(hw.stop_overrun({}, .03, 1000))                          # already at the centre
         self.assertIsNone(hw.stop_overrun({**moving, "lapses": 1}, .03, 1000))     # restarted on the way
         with redirect_stdout(io.StringIO()):
-            for wrong in ({"stop_only": False, "stop_delay": 100.0}, {"stop_only": True, "stop_delay": 900.0}):
+            for wrong in ({"stop_only": False, "stop_delay": 100.0}, {"stop_only": True, "stop_delay": 900.0},
+                          {"stop_only": True, "board_mm": 0.0}):
                 with self.assertRaises(SystemExit):
                     hw.cmd_motion(SimpleNamespace(command="belt", repeat=1, **wrong))
 
