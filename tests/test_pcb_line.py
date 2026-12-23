@@ -358,6 +358,10 @@ class LineTests(TestCase):
         first = self.line.cycles[0]
         # Three shots failed: logged, and it went the defective way, never on as good.
         self.assertEqual((first["result"], first["note"], first["route"]), (None, "미판정", "불량함"))
+        # The page shows the picture that could not be judged, and why.
+        self.assertEqual(first["reason"], "시간 초과")
+        self.assertTrue(self.line.frame_path(first["image_url"]).is_file())
+        self.assertEqual(self.line.snapshot()["cycles"][0]["reason"], "시간 초과")
         self.assertEqual([e["kind"] for e in self.line.events[:3]], ["판정 실패", "판정 실패", "미판정"])
         # The next board failed the same way: past five recoveries in a row the line stops.
         self.assertEqual(self.line.state, "ERROR")

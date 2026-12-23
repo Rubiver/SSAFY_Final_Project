@@ -33,13 +33,15 @@
     if (shown?.original_url) $("original").href = shown.original_url;
     if (!shown) {$("frame-title").textContent = "검사 프레임"; $("facts").replaceChildren(); return;}
     if ($("frame").getAttribute("src") !== shown.image_url) $("frame").src = shown.image_url;
-    $("frame").alt = `${shown.pcb_id} 판정 프레임: ${RESULT[shown.result]}`;
+    $("frame").alt = `${shown.pcb_id} 판정 프레임: ${RESULT[shown.result] || "미판정"}`;
     $("frame-title").textContent = `${shown.pcb_id} · ${shown.source}`;
-    $("verdict").textContent = RESULT[shown.result];
-    $("verdict").dataset.result = shown.result;
+    // A board that could not be judged has no result and no inspection; it goes the defective way.
+    $("verdict").textContent = RESULT[shown.result] || "미판정";
+    $("verdict").dataset.result = shown.result || "NG";
     const inspection = !cycle || cycle.number === live?.number ? live?.inspection : null;
     const defects = inspection ? inspection.defects.map((d) => d.class_name) : shown.defects;
-    const facts = [["검출 결함", tally(defects) || "없음"]];
+    const facts = shown.result ? [["검출 결함", tally(defects || []) || "없음"]] :
+      [["판정", "판정하지 못해 불량 쪽으로 보냄"], ["이유", shown.reason || "자동 복구 기록 확인"]];
     if (inspection) facts.push(
       ["중심 (px)", inspection.center_px.map((v) => v.toFixed(0)).join(", ")],
       live.target ? ["흡착 좌표 (mm)", `${live.target.x_mm.toFixed(1)}, ${live.target.y_mm.toFixed(1)}`] :
@@ -183,7 +185,7 @@
     if (confirm("팔레트의 불량 PCB를 모두 치웠나요? 적재 수를 0으로 되돌립니다.")) command("/api/pallet/empty", {}).then(() => call("/api/line").catch(() => {}));
   });
   $("fill-pallet").addEventListener("click", () => {
-    if (confirm("시험용: 실제로 쌓지 않고 팔레트 적재 수를 최대로 만듭니다. 라인이 돌고 있으면 이번 사이클 뒤 반출 대기로 멈춥니다.")) command("/api/pallet/fill", {}).then(() => call("/api/line").catch(() => {}));
+    if (confirm("시험용: 실제로 쌓지 않고 팔레트 적재 수를 최대로 만듭니다. 벨트가 보드를 기다리는 중이면 바로, 다른 동작 중이면 그 동작을 끝낸 뒤 반출 대기로 멈춥니다.")) command("/api/pallet/fill", {}).then(() => call("/api/line").catch(() => {}));
   });
   $("follow").addEventListener("click", () => {selected = null; render(latest);});
   [...document.querySelectorAll("[name=mode]"), $("area")].forEach((n) => n.addEventListener("change", () => latest && render(latest)));

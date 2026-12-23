@@ -444,7 +444,8 @@ class LineController:
                     # An unjudged board must never continue as good: it goes the defective way.
                     self._recover("미판정", reason, "양품으로 넘기지 않고 불량 경로로 보냅니다", record)
         if message is None:
-            record["note"] = "미판정"
+            record.update(note="미판정", reason=reason)
+            self._write_frame(record, frames[0])   # nothing to box, but it shows what the camera saw
         else:
             record.update(result=message["result"], inspection=message)
             self._save_frame(record, frames[0], message, model)
@@ -515,7 +516,7 @@ class LineController:
                 record = {"number": number, "pcb_id": f"PCB-{number:04d}", **board, "result": None,
                           "route": None, "retries": {"judge": 0, "pick": 0, "grip": 0},
                           "cycle_s": 0.0, "position_error_mm": None, "image_url": None, "original_url": None, "target": None,
-                          "inspection": None, "error": None, "note": None}
+                          "inspection": None, "error": None, "note": None, "reason": None}
                 began = self.clock
                 try:
                     self._cycle(pool, model, record)
@@ -607,13 +608,16 @@ class LineController:
         return path
 
     def _save_frame(self, record, frame, message, model):
-        from PIL import Image
         annotated = annotate(frame, message)
         if self.run["mode"] == "hardware":
             # Simulated pictures stay out of the history of real inspections.
             record["original_url"] = self.inspector.predictions.register(
                 frame, annotated, message, model)["original_url"]
-        Image.fromarray(annotated).save(self._directory() / f"{record['number']}.jpg", quality=88)
+        self._write_frame(record, annotated)
+
+    def _write_frame(self, record, picture):
+        from PIL import Image
+        Image.fromarray(picture).save(self._directory() / f"{record['number']}.jpg", quality=88)
         record["image_url"] = f"/line/frames/{self.run['id']}/{record['number']}.jpg"
 
     def _save_cycle(self, record):
@@ -668,7 +672,7 @@ class LineController:
             cell = self.cell
             pallet = self.pallet()
             brief = [{k: c.get(k) for k in ("number", "pcb_id", "truth", "source", "result", "route", "retries",
-                                            "cycle_s", "position_error_mm", "image_url", "original_url", "error", "note")}
+                                            "cycle_s", "position_error_mm", "image_url", "original_url", "error", "note", "reason")}
                      | {"defects": [d["class_name"] for d in (c["inspection"] or {}).get("defects", [])]}
                      for c in self.cycles]
             return {
