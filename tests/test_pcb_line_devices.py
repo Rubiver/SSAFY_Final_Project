@@ -1753,11 +1753,11 @@ class HardwareLineTests(TestCase):
         self.assertFalse(handler._remote_refused("/api/pallet"))
         self.assertFalse(handler._remote_refused("/api/pallet/empty"))
         self.assertTrue(handler._remote_refused("/api/line/start"))
-        self.assertTrue(handler._remote_refused("/api/pallet/fill"))     # the test aid stays on the laptop
+        self.assertFalse(handler._remote_refused("/api/pallet/fill"))    # the hand-over is tried from the SO-ARM laptop
         self.assertTrue(handler._remote_refused("/line"))
         handler.client_address = ("127.0.0.1", 5000)
         self.assertFalse(handler._remote_refused("/api/line/start"))
-        self.assertEqual(refusals, [403, 403, 403])
+        self.assertEqual(refusals, [403, 403])
 
     def test_a_fixed_pick_needs_no_calibration_or_camera_coordinates(self):
         self.config["dobot"].update(reject_bin_mm=[None] * 3, pick_mm=[230, 5, -20], pallet_mm=[60, -200, -24],

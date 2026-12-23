@@ -168,9 +168,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    # Other computers (e.g. the transport team's SO-ARM) may only read and empty the pallet;
+    # Other computers (e.g. the transport team's SO-ARM) may only read, fill (a test) and empty the pallet;
     # starting the line or an emergency stop stays on the laptop itself.
-    REMOTE_ROUTES = {"/api/pallet", "/api/pallet/empty"}
+    REMOTE_ROUTES = {"/api/pallet", "/api/pallet/empty", "/api/pallet/fill"}
 
     def _remote_refused(self, path):
         try:
@@ -179,7 +179,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             local = False
         if local or path in self.REMOTE_ROUTES:
             return False
-        self.send_error(403, "Only /api/pallet and /api/pallet/empty are served to other computers")
+        self.send_error(403, "Only /api/pallet, /api/pallet/empty and /api/pallet/fill are served to other computers")
         return True
 
     def do_GET(self):
@@ -364,7 +364,7 @@ def main():
     parser.add_argument("command", choices=["serve"])
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="127.0.0.1",
-                        help="0.0.0.0: 다른 컴퓨터가 /api/pallet, /api/pallet/empty 를 쓸 수 있음 (그 밖의 API는 이 노트북에서만)")
+                        help="0.0.0.0: 다른 컴퓨터가 /api/pallet, /api/pallet/empty, /api/pallet/fill 을 쓸 수 있음 (그 밖의 API는 이 노트북에서만)")
     parser.add_argument("--ros", action="store_true",
                         help="ROS 2 토픽으로 팔레트 상태 발행 (/pcb_line/pallet_*). 먼저 ROS 2를 source 하세요")
     args = parser.parse_args()
@@ -383,7 +383,7 @@ def main():
             signal.signal(getattr(signal, name), lambda *_: sys.exit(0))
     print(f"PCB dashboard: http://127.0.0.1:{server.server_port} (Ctrl+C to stop)", flush=True)
     if args.host != "127.0.0.1":
-        print(f"다른 컴퓨터: http://<이 노트북 IP>:{server.server_port}/api/pallet (GET), /api/pallet/empty (POST)", flush=True)
+        print(f"다른 컴퓨터: http://<이 노트북 IP>:{server.server_port}/api/pallet (GET), /api/pallet/empty, /api/pallet/fill (POST)", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
