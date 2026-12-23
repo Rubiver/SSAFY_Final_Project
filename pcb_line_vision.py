@@ -85,14 +85,23 @@ def board_mask(frame):
 
 def locate_board(frame):
     """Find the largest coloured region of an RGB frame and fit a rotated rectangle."""
+    boards = locate_boards(frame)
+    if not boards:
+        raise BoardNotFound()
+    return boards[0]
+
+
+def locate_boards(frame, min_area=MIN_BOARD_AREA):
+    """Every coloured region of at least min_area (fraction of the frame), largest first."""
     import cv2
     mask, scale = board_mask(frame)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        raise BoardNotFound()
-    contour = max(contours, key=cv2.contourArea)
-    if cv2.contourArea(contour) < MIN_BOARD_AREA * mask.size:
-        raise BoardNotFound()
+    found = [c for c in contours if cv2.contourArea(c) >= min_area * mask.size]
+    return [_fit_board(c, scale) for c in sorted(found, key=cv2.contourArea, reverse=True)]
+
+
+def _fit_board(contour, scale):
+    import cv2
     (cx, cy), (w, h), angle = cv2.minAreaRect(contour)
     # minAreaRect may swap the sides; keep the orientation nearest to upright.
     while angle >= 45:

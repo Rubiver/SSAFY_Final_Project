@@ -26,16 +26,18 @@ from threading import Event, RLock, Thread
 import argparse
 import json
 import math
+import os
 import socket
 import struct
+import tempfile
 import time
 import uuid
 
 import pcb_belt_rpi as pi
 from pcb_belt_rpi import MAX_DATAGRAM, seal, unseal
 from pcb_inference import InferenceError
-from pcb_line_vision import (CHROMA_THRESHOLD, BoardNotFound, Calibration, board_mask, locate_board, locate_on_belt,
-                             set_belt_colour, state_dir)
+from pcb_line_vision import (CHROMA_THRESHOLD, MIN_BOARD_AREA, BoardNotFound, Calibration, board_mask, locate_board,
+                             locate_boards, locate_on_belt, set_belt_colour, state_dir)
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_NAME = "pcb_line_devices.json"
@@ -169,7 +171,6 @@ def port_users(port):
     exclusive=True cannot stop a program that opened the port before us without a lock, such as
     the Dobot's ROS 2 nodes: it would read our replies and mix its commands with ours.
     """
-    import os
     proc = Path("/proc")
     if not proc.is_dir():
         return []
@@ -270,6 +271,38 @@ class Operator(Device):
             gone = gone + 1 if not self.camera.board_visible() else 0
             self.wait(0.05)
         self.state = "대기"
+
+
+# --- How many boards lie on the pallet ---------------------------------------------------
+
+def read_pallet(path, capacity):
+    """The saved count; 0 before the first board. An unreadable file counts as a full pallet: the line
+    then waits for "pallet emptied" instead of driving the Dobot into boards nobody counted."""
+    path = Path(path)
+    if not path.is_file():
+        return 0
+    try:
+        count = json.loads(path.read_text(encoding="utf-8"))["count"]
+        if type(count) is int and count >= 0:
+            return count
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return capacity
+
+
+def write_pallet(path, count):
+    """Replace the file in one step, so a crash or a power cut leaves the old count or the new one."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".pallet-", delete=False, encoding="utf-8") as handle:
+        temporary = Path(handle.name)
+        handle.write(json.dumps({"count": count}))
+        handle.flush()
+        os.fsync(handle.fileno())
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 # --- Dobot Magician: arm and suction cup on USB ------------------------------------------
@@ -405,9 +438,11 @@ class DobotArm(Device):
     CARRY_MM = 50.0                                # a held board crosses this high above the belt
     RELEASE_GAP_MM = 1.0                           # a board is let go this far above the stack
 
-    def __init__(self, link, config, wait, board_visible, pallet_path=None):
+    def __init__(self, link, config, wait, board_visible, pallet_path=None, before_pick=lambda: None):
+        """board_visible: whether the board is still on the belt after a pick. before_pick: called while
+        the arm is still out of the camera's view, to note what lies on the belt."""
         super().__init__(wait)
-        self.link, self.config, self.board_visible = link, config, board_visible
+        self.link, self.config, self.board_visible, self.before_pick = link, config, board_visible, before_pick
         self.lock_x = config.get("lock_x_mm")
         self.offset = [float(v) for v in (list(config.get("pick_offset_mm") or []) + [0, 0, 0])[:3]]
         self.rest = tuple(config["rest_mm"]) if config.get("rest_mm") else None
@@ -415,12 +450,7 @@ class DobotArm(Device):
         self.halted = False
         self.last = None
         self.pallet_path = pallet_path
-        self.pallet_count = 0
-        if pallet_path and Path(pallet_path).is_file():
-            try:
-                self.pallet_count = int(json.loads(Path(pallet_path).read_text(encoding="utf-8"))["count"])
-            except (OSError, ValueError, KeyError, TypeError):
-                self.pallet_count = 0
+        self.pallet_count = read_pallet(pallet_path, self.pallet_capacity) if pallet_path else 0
 
     @property
     def pallet_capacity(self):
@@ -432,8 +462,7 @@ class DobotArm(Device):
 
     def _save_pallet(self):
         if self.pallet_path:
-            Path(self.pallet_path).parent.mkdir(parents=True, exist_ok=True)
-            Path(self.pallet_path).write_text(json.dumps({"count": self.pallet_count}), encoding="utf-8")
+            write_pallet(self.pallet_path, self.pallet_count)
 
     def _check(self, x, y, z, box=True):
         """Joint angles for a target, or DeviceFault. box False skips limits_mm, not the X rule."""
@@ -731,7 +760,7 @@ class DobotArm(Device):
         pallet_x, pallet_y, pallet_z = self.config["pallet_mm"]
         thickness = float(self.config.get("pallet_thickness_mm", 4.0))
         if self.pallet_full:
-            raise DeviceFault(f"팔레트에 이미 {self.pallet_count}장이 있습니다. 비운 뒤 복구하세요.")
+            raise DeviceFault(f"팔레트에 이미 {self.pallet_count}장이 있습니다. 비운 뒤 '팔레트 비움'을 누르세요.")
         if self.fixed_pick:
             seen = None                            # the conveyor puts every board here
             x, y, belt = self.fixed_pick
@@ -757,6 +786,7 @@ class DobotArm(Device):
         to_rest = self._route((pallet_x, pallet_y, carry), rest, box=False)
         self.last = {"target_mm": [x, y], "seen_mm": list(seen) if seen else None, "error_mm": None,
                      "waypoints": len(to_board) + len(to_pallet) - 2}
+        self.before_pick()
         if rise:
             self.state = "상승"
             self._move(*start, self.LINEAR_MOVE)
@@ -777,13 +807,15 @@ class DobotArm(Device):
             self.link.suction(False)
             self.state = "흡착 실패"
             return False
-        self.state = f"팔레트 {self.pallet_count + 1}번째 층에 내려놓기"
+        # Counted before it is let go: after an emergency stop from here on, the board lies on the
+        # pallet or drops there on recovery. One too many leaves a gap, one too few hits the stack.
+        self.pallet_count += 1
+        self._save_pallet()
+        self.state = f"팔레트 {self.pallet_count}번째 층에 내려놓기"
         self._move(pallet_x, pallet_y, place, self.LINEAR_MOVE)
         self.link.suction(False)
         self.wait(self.config["suction_wait_s"])
         self._move(pallet_x, pallet_y, carry, self.LINEAR_MOVE)
-        self.pallet_count += 1
-        self._save_pallet()
         # Back to the rest pose (home) before the belt runs again: out of the camera's way.
         self.state = "원위치로 복귀"
         for point in to_rest:
@@ -800,6 +832,7 @@ class DobotArm(Device):
         bin_x, bin_y, bin_z = self.config["reject_bin_mm"]
         joints = [self._check(*p) for p in ((x, y, travel), (x, y, belt), (bin_x, bin_y, travel), (bin_x, bin_y, bin_z))]
         self.last = {"target_mm": [x, y], "joints_deg": [list(j) for j in joints], "error_mm": None}
+        self.before_pick()
         self.state = "하강 · 흡착"
         self._move(x, y, travel, self.JOINT_MOVE)
         self._move(x, y, belt, self.LINEAR_MOVE)
@@ -826,13 +859,11 @@ class DobotArm(Device):
         self.state = reason
 
     def ready(self):
+        """Recovering says nothing about the pallet: only "pallet emptied" sets its count to zero."""
         self.link.force_stop()
         self.link.suction(False)
         self.link.clear_alarms()
         self.halted = False
-        if self.pallet_full:
-            self.pallet_count = 0                  # recovering after a full pallet means it was emptied
-            self._save_pallet()
         super().ready()
 
     def close(self):
@@ -1182,6 +1213,8 @@ class RealSense(Device):
     EDGE_MARGIN = 0.01                             # fraction of the frame width
     AUTO_WARMUP_FRAMES = 25
     calibration = belt = latest = None
+    AT_STOP = 0.2                                  # a board this near the stop point (share of the image) is the one to pick
+    neighbours = ()                                # the other boards in view, noted by before_pick
     trace = False                                  # print every frame the belt stop looks at
 
     def __init__(self, config, wait):
@@ -1292,6 +1325,25 @@ class RealSense(Device):
             return True
         except BoardNotFound:
             return False
+
+    def before_pick(self):
+        """Note the boards lying beside the one at the stop: they stay when that one is picked."""
+        frame = self.capture()
+        # Down to half the usual size, so a neighbour just coming into view is not taken for a new board.
+        boards = locate_boards(frame, MIN_BOARD_AREA / 2)
+        axis = "xy".index(self.config["belt_axis"])
+        size = (frame.shape[1], frame.shape[0])[axis]
+        away = lambda board: abs(board.center[axis] - stop_point(self.config["roi"], frame.shape, axis))
+        target = min(boards, key=away, default=None)
+        if target is not None and away(target) > self.AT_STOP * size:
+            target = None
+        self.neighbours = [board for board in boards if board is not target]
+
+    def pick_missed(self):
+        """True if a board is in view that was no neighbour before the pick: the board still lies at the
+        stop, or it fell off the cup somewhere else on the belt."""
+        return any(not any(math.dist(board.center, old.center) <= max(old.size) / 4 for old in self.neighbours)
+                   for board in locate_boards(self.capture()))
 
     def board_offset(self):
         """Distance of the board from the stop point along the belt, as a fraction of the image.
@@ -1703,8 +1755,9 @@ class HardwareCell:
             self.camera.calibration = self.calibration
             if dobot_on:
                 link = open_dobot(self.config["dobot"]["port"])
-                self.dobot = self._add(DobotArm(link, self.config["dobot"], wait, lambda: self.camera.board_visible(),
-                                                pallet_path=state_dir(root) / "pallet.json"))
+                self.dobot = self._add(DobotArm(link, self.config["dobot"], wait, self.camera.pick_missed,
+                                                pallet_path=state_dir(root) / "pallet.json",
+                                                before_pick=self.camera.before_pick))
             else:
                 self.dobot = self._add(Operator(wait, self.camera))
             self.conveyor = self._add(Conveyor(BeltHub(self.config["conveyor"]), self.camera,
@@ -2458,7 +2511,8 @@ def cmd_motion(args):
         else:
             camera.calibration = Calibration.load(state_dir(ROOT) / "calibration.json")
             link = open_dobot(config["dobot"]["port"])
-            dobot = DobotArm(link, config["dobot"], time.sleep, camera.board_visible)
+            dobot = DobotArm(link, config["dobot"], time.sleep, camera.pick_missed,
+                             pallet_path=state_dir(ROOT) / "pallet.json", before_pick=camera.before_pick)
             devices, first = [dobot], dobot.prepare
 
             def action():

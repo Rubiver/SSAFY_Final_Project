@@ -1051,6 +1051,97 @@ class DriverTests(TestCase):
                 dobot_ik(*(u + (v - u) * i / 40 for u, v in zip(a, b)))
         self.assertEqual(arm.pallet_count, 1)
 
+    PALLET = {"pick_mm": [200, 0, -20], "pallet_mm": [60, -230, -10], "pallet_thickness_mm": 4, "pallet_capacity": 5}
+
+    def pallet_arm(self, count=None, text=None, visible=lambda: False, **options):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "line" / "pallet.json"
+        if count is not None or text is not None:
+            path.parent.mkdir()
+            path.write_text(json.dumps({"count": count}) if text is None else text)
+        arm = hw.DobotArm(self.link, {**CONFIG["dobot"], **self.PALLET}, self.sleep, visible, path, **options)
+        arm.start()
+        return arm, path
+
+    def test_recovering_keeps_the_number_of_boards_on_the_pallet(self):
+        for count in (3, 5):
+            arm, path = self.pallet_arm(count)
+            arm.halt("비상정지")
+            arm.ready()
+            self.assertEqual((arm.pallet_count, json.loads(path.read_text())["count"]), (count, count))
+        with self.assertRaisesRegex(hw.DeviceFault, "팔레트 비움"):       # still full: the Dobot does not move
+            arm.stack(0, 0)
+        self.assertEqual(self.dobot.targets, [])
+
+    def test_a_stop_while_laying_a_board_down_still_counts_it(self):
+        for when in ("lowering", "released"):
+            arm, path = self.pallet_arm(2)
+            suction, move = arm.link.suction, arm._move
+
+            def stop_on_release(on):
+                suction(on)
+                if not on:
+                    arm.halt("비상정지")
+
+            def stop_when_low(x, y, z, *args, **options):
+                if y == -230 and z < 5:
+                    arm.halt("비상정지")
+                move(x, y, z, *args, **options)
+            stop = (patch.object(arm.link, "suction", stop_on_release) if when == "released"
+                    else patch.object(arm, "_move", stop_when_low))
+            with stop, self.assertRaisesRegex(hw.DeviceFault, "정지"):
+                arm.stack(0, 0)
+            arm.ready()
+            self.assertEqual((arm.pallet_count, json.loads(path.read_text())["count"]), (3, 3), when)
+
+    def test_a_failed_pick_is_not_counted(self):
+        arm, path = self.pallet_arm(2, visible=lambda: True)
+        self.assertFalse(arm.stack(0, 0))
+        self.assertEqual((arm.pallet_count, json.loads(path.read_text())["count"]), (2, 2))
+
+    def test_an_unreadable_pallet_count_is_a_full_pallet_and_a_missing_one_an_empty_one(self):
+        self.assertEqual(self.pallet_arm()[0].pallet_count, 0)
+        for text in ('{"cou', "", "[]", '{"count": "2"}', '{"count": -1}', '{"count": true}', '{"count": null}'):
+            arm, path = self.pallet_arm(text=text)
+            self.assertTrue(arm.pallet_full, text)
+        with patch.object(Path, "replace", side_effect=OSError("power cut")), self.assertRaises(OSError):
+            hw.write_pallet(path, 1)
+        self.assertEqual(path.read_text(), text)                         # the old file is whole
+        hw.write_pallet(path, 1)
+        self.assertEqual((hw.read_pallet(path, 5), [p.name for p in path.parent.iterdir()]), (1, ["pallet.json"]))
+
+    def test_a_neighbour_on_the_belt_is_not_mistaken_for_a_failed_pick(self):
+        def frame(*centres, width=500):
+            image = np.full((1080, 1920, 3), 60, np.uint8)
+            for x in centres:
+                image[340:740, max(0, x - width // 2):x + width // 2] = (20, 130, 60)
+            return image
+        camera = FakeCamera({**CONFIG["camera"], "roi": []}, self.sleep)
+        shown = []
+        camera._frame = lambda: shown[-1]
+
+        def missed(before, after):
+            shown.append(before)
+            camera.before_pick()
+            shown.append(after)
+            return camera.pick_missed()
+        for stop in (960, 1200, 720):                                   # wherever near the centre it lies
+            self.assertFalse(missed(frame(stop), frame()))
+            self.assertTrue(missed(frame(stop), frame(stop)))           # not picked at all
+            self.assertTrue(missed(frame(stop), frame(stop + 60)))      # only pushed
+        self.assertFalse(missed(frame(960, 1650), frame(1650)))         # picked, the next board waits
+        self.assertFalse(missed(frame(960, 1920), frame(1920)))         # ... half in view
+        self.assertTrue(missed(frame(960, 1650), frame(960, 1650)))
+        self.assertTrue(missed(frame(960, 1650), frame(400, 1650)))     # fell off the cup on the way
+        # The same through the arm: the board at the stop is carried off while the next one waits.
+        shown.append(frame(960, 1650))
+        arm, _ = self.pallet_arm(0, visible=camera.pick_missed, before_pick=camera.before_pick)
+        suction = arm.link.suction
+        with patch.object(arm.link, "suction", lambda on: (suction(on), on and shown.append(frame(1650)))):
+            self.assertTrue(arm.stack(0, 0))
+        self.assertEqual(arm.pallet_count, 1)
+
     def test_a_fixed_pick_goes_straight_down_from_home_then_up_50_mm(self):
         # The cell as measured: home, the board centre where the conveyor stops it, the pallet.
         self.dobot.position = [209.7, 0.0, 100.0]
@@ -1730,6 +1821,29 @@ class HardwareLineTests(TestCase):
         self.start(["OK"])
         self.finish()
         self.assertEqual((self.line.state, len(self.dobot.homed_from)), ("IDLE", 4))
+
+    def test_recovering_from_an_emergency_stop_at_a_full_pallet_waits_until_it_is_emptied(self):
+        self.config["dobot"].update(reject_bin_mm=[None] * 3, pallet_mm=[60, -200, -24], pallet_thickness_mm=4,
+                                    pallet_capacity=1)
+        self.config["arm"]["enabled"] = self.config["agv"]["enabled"] = False
+        self.start(["NG", "NG"])
+        self.wait_for(lambda: self.line.state == "PALLET", 40)
+        self.line.estop()
+        self.finish()
+        message = self.line.reset()["message"]
+        self.assertIn("팔레트는 1장", message)
+        self.assertEqual(self.line.pallet()["count"], 1)                 # the board still lies there
+        belt, moves = len(self.motor.log), len(self.dobot.targets)
+        self.start(["NG"])
+        self.wait_for(lambda: self.line.state == "PALLET", 40)
+        self.assertEqual(len(self.motor.log), belt)
+        self.assertNotIn([60, -200, -19], self.dobot.targets[moves:])    # nothing laid onto the board there
+        self.line.empty_pallet()
+        self.wait_for(lambda: self.line.pallet()["full"], 40)            # emptied, then one board laid down
+        self.assertIn([60, -200, -19], self.dobot.targets[moves:])
+        self.line.stop()
+        self.finish()
+        self.assertEqual(self.line.state, "IDLE")
 
     def test_stopping_while_the_pallet_waits(self):
         self.config["dobot"].update(reject_bin_mm=[None] * 3, pallet_mm=[60, -200, -24], pallet_thickness_mm=4,
