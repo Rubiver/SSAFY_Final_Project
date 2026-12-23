@@ -15,6 +15,7 @@ Each class has the methods of its simulated counterpart in pcb_line_sim.py.
   python pcb_line_devices.py belt|pick|arm --repeat N            (moves the robot)
   python pcb_line_devices.py belt --stop-only     # belt and camera only: stop the board at the centre
   python pcb_line_devices.py belt --stop-only --trace   # ... and print every frame the stop looks at
+  python pcb_line_devices.py belt --stop-only --repeat 10 --stop-delay 190   # ... how far a late stop overruns
 
 Protocol sources: Dobot Communication Protocol V1.1.5 (2019-08-05); Feetech STS register table and
 packet format from LeRobot v0.4.0 and scservo_sdk. The conveyor motor runs on a Raspberry Pi (pcb_belt_rpi.py). None of this has run on real equipment yet.
@@ -1022,6 +1023,8 @@ class Conveyor(Device):
         super().__init__(wait)
         self.hub, self.camera, self.config, self.stopping = hub, camera, config, stopping
         self.direction = None                      # sign of a board's offset change while fed, once seen
+        self.stop_delay_s = 0.0                    # belt test only: hold the stop back, as a slower link would
+        self.fed = {}                              # how the last feed stopped, for the belt test
 
     def _renew(self, lapses):
         """Keep the run alive; restart it after a Wi-Fi gap, at most LAPSES times. Returns the count."""
@@ -1046,13 +1049,14 @@ class Conveyor(Device):
 
         False means the operator asked to stop before a board arrived.
         """
-        self.state = "투입 중"
+        self.state, self.fed = "투입 중", {}
         self.camera.flush()
         offset = self.camera.board_offset()
         if offset is None or abs(offset) > self.RESTING:
             limit = time.monotonic() + self.config["feed_timeout_s"]
             self.hub.run()
             seen, lost, last, lapses, first = 0, 0, None, 0, None
+            path = deque(maxlen=12)                # (time, offset) of the latest frames
             while seen < self.CONFIRM:
                 if self.stopping():
                     self.hub.stop()
@@ -1077,8 +1081,15 @@ class Conveyor(Device):
                     else:
                         seen = seen + 1 if abs(offset) <= self.CENTER else 0
                     last = offset
+                    path.append((time.monotonic(), offset))
                 lapses = self._renew(lapses)
+            ordered = time.monotonic()
+            while time.monotonic() - ordered < self.stop_delay_s:
+                self.wait(0.005)
+                self.hub.renew()                   # a Wi-Fi gap here ends the test run: no restart
+            told = time.monotonic()
             self.hub.stop()
+            self.fed = {"path": list(path), "lapses": lapses, "confirm_s": time.monotonic() - told}
             if first is not None and last is not None and abs(last - first) > 0.02:
                 self.direction = 1 if last > first else -1
         self.state = "정지 · 카메라 확인"
@@ -2319,9 +2330,80 @@ def cmd_teach(args):
     print(f"저장: {path}\n먼저 낮은 speed_ticks_s로 'arm' 명령을 실행해 경로를 확인하세요.")
 
 
+def stop_overrun(fed, rest, size):
+    """How far a board ran on after the stop was decided, from Conveyor.fed. Pixels along the travel.
+
+    None if the belt did not move or no motion was seen. overrun_s is that distance at the speed seen
+    just before: camera, program, Wi-Fi and motor together.
+    """
+    path = fed.get("path", [])
+    if len(path) < 3 or fed["lapses"]:
+        return None
+    times, offsets = [t - path[0][0] for t, _ in path], [v for _, v in path]
+    middle, centre = sum(times) / len(times), sum(offsets) / len(offsets)
+    spread = sum((t - middle) ** 2 for t in times)
+    speed = sum((t - middle) * (v - centre) for t, v in zip(times, offsets)) / spread if spread else 0.0
+    if abs(offsets[-1] - offsets[0]) < 0.01 or not speed:
+        return None
+    direction = 1 if speed > 0 else -1
+    overrun = (rest - offsets[-1]) * direction
+    return {"rest_px": rest * direction * size, "overrun_px": overrun * size, "speed_px_s": abs(speed) * size,
+            "overrun_s": overrun / abs(speed), "confirm_s": fed["confirm_s"]}
+
+
+def mm_per_px(config, root):
+    """Scale of the belt along its travel at the stop point, or None without a usable calibration."""
+    shape, axis = (config["height"], config["width"]), "xy".index(config["belt_axis"])
+    try:
+        calibration = Calibration.load(state_dir(root) / "calibration.json")
+    except (InferenceError, OSError, ValueError, KeyError):
+        return None
+    if calibration is None:
+        return None
+    at = [stop_point(config["roi"], shape, 0), stop_point(config["roi"], shape, 1)]
+    ends = [[v + (step if i == axis else 0) for i, v in enumerate(at)] for step in (-50, 50)]
+    return math.dist(*(calibration.to_mm(end) for end in ends)) / 100
+
+
+def save_overruns(rows, delay_ms, scale, root):
+    """Append the runs to stop_test.csv and print their summary."""
+    if not rows:
+        return print("밀린 거리를 잰 기록이 없습니다. 보드를 화면 중앙에서 떨어진 투입구에 놓고 다시 하세요.")
+    path = state_dir(root) / "stop_test.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    keys = ("rest_px", "overrun_px", "speed_px_s", "overrun_s", "confirm_s", "trip_s")
+    new = not path.exists()
+    with path.open("a", encoding="utf-8") as file:
+        if new:
+            file.write("time,stop_delay_ms,mm_per_px," + ",".join(keys) + "\n")
+        for row in rows:
+            values = ["" if row[key] is None else f"{row[key]:.4f}" for key in keys]
+            file.write(f"{row['time']},{delay_ms:g},{'' if scale is None else f'{scale:.5f}'}," + ",".join(values) + "\n")
+
+    def line(label, values):
+        mean, worst = sum(values) / len(values), max(values, key=abs)
+        text = f"{label}: 평균 {mean:+.0f}px, 최대 {worst:+.0f}px"
+        print(text if scale is None else text + f" (평균 {mean * scale:+.1f}mm, 최대 {worst * scale:+.1f}mm)")
+    print(f"\n[밀림 시험] {len(rows)}회 · 일부러 늦춘 시간 {delay_ms:g} ms")
+    line("정지 명령 뒤 밀린 거리", [row["overrun_px"] for row in rows])
+    line("화면 중앙에서 멈춘 위치", [row["rest_px"] for row in rows])
+    print(f"정지 명령부터 멈출 때까지: 평균 {sum(row['overrun_s'] for row in rows) / len(rows) * 1000:.0f} ms (카메라·모터 포함)")
+    trips = [row["trip_s"] for row in rows if row["trip_s"] is not None]
+    if trips:
+        print(f"Wi-Fi 왕복: 평균 {sum(trips) / len(trips) * 1000:.0f} ms, 최대 {max(trips) * 1000:.0f} ms")
+    if scale is None:
+        print("mm로 보려면 카메라 보정(calibrate)이 필요합니다.")
+    print(f"저장: {path}")
+
+
 def cmd_motion(args):
     """Repeat one station alone and report the success rate (WBS 4.4 and 5.3)."""
-    stop_only = getattr(args, "stop_only", False)
+    stop_only, delay_ms = getattr(args, "stop_only", False), getattr(args, "stop_delay", 0.0)
+    if delay_ms and not stop_only:
+        raise SystemExit("--stop-delay는 --stop-only와 함께 쓰세요.")
+    if not 0 <= delay_ms <= 500:
+        raise SystemExit("--stop-delay는 0~500 ms여야 합니다.")
+    rows, scale = [], None
     if args.command == "belt":
         # The belt is tried before the robots are measured; without discharge it needs no distances.
         config = load_config(only=("conveyor", "camera"),
@@ -2343,14 +2425,31 @@ def cmd_motion(args):
         if args.command == "belt":
             belt = Conveyor(BeltHub(config["conveyor"]), camera, config["conveyor"], time.sleep)
             devices, first = [belt], belt.prepare
+            belt.stop_delay_s = delay_ms / 1000
+            scale = mm_per_px(config["camera"], ROOT) if stop_only else None
 
             def action():
+                belt.hub.trips.clear()
                 belt.feed()
-                offset = camera.board_offset()
+                offsets = sorted(v for v in (camera.board_offset() for _ in range(belt.LOST)) if v is not None)
+                if not offsets:
+                    raise DeviceFault("멈춘 보드의 위치를 읽지 못했습니다. roi와 조명을 확인하세요.")
+                offset = offsets[len(offsets) // 2]
                 size = config["camera"]["width" if config["camera"]["belt_axis"] == "x" else "height"]
-                print(f"정지 위치: 화면 중앙에서 {offset * 100:+.1f}% ({offset * size:+.0f}px, 진행 방향이 +)")
+                print(f"정지 위치: 화면 중앙에서 {offset * 100:+.1f}% ({offset * size:+.0f}px, 화면 오른쪽/아래가 +)")
                 if not stop_only:
                     belt.release()
+                    return True
+                run = stop_overrun(belt.fed, offset, size)
+                if run is None:
+                    print("밀린 거리는 재지 못했습니다 (벨트가 움직이지 않았거나 Wi-Fi 끊김으로 다시 출발함).")
+                else:
+                    trips = list(belt.hub.trips)
+                    rows.append({**run, "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                 "trip_s": sum(trips) / len(trips) if trips else None})
+                    print(f"정지 명령 뒤 밀린 거리: {run['overrun_px']:+.0f}px"
+                          + ("" if scale is None else f" ({run['overrun_px'] * scale:+.1f}mm)")
+                          + f", 멈출 때까지 {run['overrun_s'] * 1000:.0f} ms")
                 return True
         else:
             camera.calibration = Calibration.load(state_dir(ROOT) / "calibration.json")
@@ -2370,7 +2469,11 @@ def cmd_motion(args):
                 input("중앙의 보드를 치우고 투입구에 다시 놓은 뒤 Enter: " if stop_only else "보드를 다시 놓고 Enter: ")
             results.append(action())
             print(f"{number}/{args.repeat}: {'성공' if results[-1] else '실패'}")
-    _guarded(devices, run)
+    try:
+        _guarded(devices, run)
+    finally:
+        if stop_only:
+            save_overruns(rows, delay_ms, scale, ROOT)     # also the runs before a Ctrl+C or a fault
     print(f"성공 {sum(results)}/{len(results)}회")
 
 
@@ -2400,6 +2503,8 @@ def main():
         if name == "belt":
             item.add_argument("--stop-only", action="store_true",
                               help="화면 중앙에서 멈추기만 하고 배출하지 않음 (release_mm, speed_mm_s 없이 시험)")
+            item.add_argument("--stop-delay", type=float, default=0.0, metavar="MS",
+                              help="정지 명령을 일부러 이만큼 늦게 보냄 (0~500 ms, --stop-only 전용). 느린 통신의 밀림을 재현")
             item.add_argument("--trace", action="store_true",
                               help="프레임마다 보드 위치, 잘림 여부(whole), offset을 출력")
         item.set_defaults(run=cmd_motion)

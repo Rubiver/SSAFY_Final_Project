@@ -427,12 +427,84 @@ class DriverTests(TestCase):
             (Path(temp) / hw.CONFIG_NAME).write_text(json.dumps(example))
             with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), \
                  patch.object(hw, "RealSense", camera), patch("builtins.input", return_value="yes"), \
-                 redirect_stdout(output):
+                 patch.object(hw, "ROOT", Path(temp)), patch.object(hw.BeltHub, "FRESH_S", 5), \
+                 redirect_stdout(output):                          # 5 s: the first rendering is slow
                 hw.cmd_motion(SimpleNamespace(command="belt", repeat=1, stop_only=True))
         self.assertEqual(self.line.motor.log, ["on", "off"])
         self.assertEqual(self.line.on_belt, "OK")                  # stopped under the camera, not discharged
         self.assertRegex(output.getvalue(), r"정지 위치: 화면 중앙에서 [+-]\d+\.\d%")
         self.assertIn("성공 1/1회", output.getvalue())
+
+    def test_belt_command_measures_how_far_a_late_stop_overruns(self):
+        # A board that moves with the motor's running time, behind a Wi-Fi of 160 ms round trip.
+        speed, width, one_way = 0.2, 1920, 0.08                    # image widths per second, px, s
+        load = hw.load_config
+        port = free_port()
+        example = json.loads((Path(hw.__file__).parent / "pcb_line_devices.example.json").read_text(encoding="utf-8"))
+        example["conveyor"].update(port=port, token=CONFIG["conveyor"]["token"])
+        example["camera"].update(belt_axis="x")
+
+        class Motor:
+            began, ran = None, 0.0
+
+            def on(self):
+                self.began = time.monotonic()
+
+            def off(self):
+                if self.began is not None:
+                    self.ran += time.monotonic() - self.began
+                self.began = None
+
+            def travel(self):
+                began = self.began
+                return speed * (self.ran + (0 if began is None else time.monotonic() - began))
+        motor = Motor()
+        link = SlowLink(self, port, one_way)
+        raspberry_pi(self, SimpleNamespace(motor=motor), link.port, lease=pi.LEASE_S)
+
+        class Camera(FakeCamera):
+            def flush(self):
+                pass
+
+            def board_offset(self):
+                time.sleep(.01)
+                return .2 - motor.travel()                         # arrives from the right
+        means, hubs = {}, []
+
+        class Hub(hw.BeltHub):
+            def __init__(self, *args):
+                super().__init__(*args)
+                hubs.append(self)
+        with TemporaryDirectory() as temp:
+            (Path(temp) / hw.CONFIG_NAME).write_text(json.dumps(example))
+            for delay in (0, 190):
+                output, motor.ran = io.StringIO(), 0.0
+                with patch.object(hw, "load_config", lambda **kwargs: load(temp, **kwargs)), \
+                     patch.object(hw, "RealSense", Camera), patch("builtins.input", return_value="yes"), \
+                     patch.object(hw, "ROOT", Path(temp)), patch.object(hw, "BeltHub", Hub), redirect_stdout(output):
+                    hw.cmd_motion(SimpleNamespace(command="belt", repeat=1, stop_only=True, stop_delay=delay))
+                hubs.pop().close()                                 # the command leaves this to its exit
+                self.assertIn(f"1회 · 일부러 늦춘 시간 {delay} ms", output.getvalue())
+            header, *rows = (hw.state_dir(temp) / "stop_test.csv").read_text(encoding="utf-8").splitlines()
+        rows = [dict(zip(header.split(","), row.split(","))) for row in rows]
+        for delay, row in zip((0, 190), rows):
+            self.assertEqual(float(row["stop_delay_ms"]), delay)
+            means[delay] = float(row["overrun_px"])
+            # Forward along the travel, although the offset falls: one way over the Wi-Fi plus the delay.
+            self.assertAlmostEqual(means[delay] / (speed * width), one_way + delay / 1000, delta=.05)
+            self.assertAlmostEqual(float(row["overrun_s"]), one_way + delay / 1000, delta=.05)
+            self.assertAlmostEqual(float(row["trip_s"]), 2 * one_way, delta=.05)
+        self.assertGreater(means[190] - means[0], .15 * speed * width)
+
+    def test_overrun_is_not_reported_when_the_belt_did_not_carry_the_board_in(self):
+        moving = {"path": [(i / 30, -.1 + i * .01) for i in range(11)], "lapses": 0, "confirm_s": .1}
+        self.assertAlmostEqual(hw.stop_overrun(moving, .03, 1000)["overrun_px"], 30)
+        self.assertIsNone(hw.stop_overrun({}, .03, 1000))                          # already at the centre
+        self.assertIsNone(hw.stop_overrun({**moving, "lapses": 1}, .03, 1000))     # restarted on the way
+        with redirect_stdout(io.StringIO()):
+            for wrong in ({"stop_only": False, "stop_delay": 100.0}, {"stop_only": True, "stop_delay": 900.0}):
+                with self.assertRaises(SystemExit):
+                    hw.cmd_motion(SimpleNamespace(command="belt", repeat=1, **wrong))
 
     def test_a_board_flickering_out_for_a_few_frames_still_stops_at_the_centre(self):
         # On the real cell the outline touched the roi edge for a frame (whole=False) on its way in.
