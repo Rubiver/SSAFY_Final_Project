@@ -1631,8 +1631,16 @@ class HardwareLineTests(TestCase):
         pallet = lambda: json.load(urlopen(url + "/api/pallet", timeout=5))
         self.assertEqual(pallet(), {"enabled": False, "count": 0, "capacity": 5, "full": False, "waiting": False,
                                     "line_state": "IDLE", "updated_at": None})
-        self.start(["OK", "NG", "NG", "NG"])
-        self.wait_for(lambda: self.line.state == "PALLET", 40)
+        during, save = [], hw.DobotArm._save_pallet
+
+        def counted(arm):
+            save(arm)
+            during.append(self.line.pallet())
+        with patch.object(hw.DobotArm, "_save_pallet", counted):
+            self.start(["OK", "NG", "NG", "NG"])
+            self.wait_for(lambda: self.line.state == "PALLET", 40)
+        # The last board counts with the Dobot still above the pallet: not yet the transport's turn.
+        self.assertEqual([(p["count"], p["full"], p["line_state"]) for p in during], [(1, False, "DOBOT"), (2, False, "DOBOT")])
         # What the transport team polls: full, and the line waiting with the belt still.
         seen = pallet()
         self.assertEqual({k: seen[k] for k in ("enabled", "count", "capacity", "full", "waiting")},
@@ -1671,19 +1679,30 @@ class HardwareLineTests(TestCase):
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}"
         post = lambda route: json.load(urlopen(Request(url + route, b"", method="POST"), timeout=5))
+        self.world.approach = 10 ** 9                                    # nobody has laid a board on the belt yet
         self.start(["OK", "OK", "OK"])
         self.wait_for(lambda: self.motor.running, 40)
-        filled = post("/api/pallet/fill")                                # during the first board
+        filled = post("/api/pallet/fill")
         self.assertEqual((filled["filled_from"], filled["count"], filled["full"]), (0, 5, True))
         self.wait_for(lambda: self.line.state == "PALLET", 40)
-        self.assertEqual(len(self.line.cycles), 1)                       # waits after the cycle it was in
-        self.assertFalse(self.motor.running)
+        self.assertEqual(self.line.cycles, [])                           # at once, without a board coming first
+        self.assertEqual(self.motor.log, ["on", "off"])
         self.assertEqual(self.dobot.targets, [[200.0, 0.0, 30.0]])       # the rise before homing: nothing was stacked
+        self.world.frames, self.world.approach = 0, 3
         self.assertEqual(post("/api/pallet/empty")["emptied"], 5)
         self.finish()
         self.assertEqual(self.line.state, "IDLE")
         self.assertEqual([c["route"] for c in self.line.cycles], ["컨베이어 끝단"] * 3)
         self.assertEqual([e["kind"] for e in self.line.events], ["팔레트 가득", "팔레트 비움"])
+        # Filled while the line is off: the next start waits before the belt moves at all.
+        post("/api/pallet/fill")
+        belt = len(self.motor.log)
+        self.start(["OK"])
+        self.wait_for(lambda: self.line.state == "PALLET", 40)
+        self.assertEqual((len(self.motor.log), self.line.cycles), (belt, []))
+        post("/api/pallet/empty")
+        self.finish()
+        self.assertEqual([c["route"] for c in self.line.cycles], ["컨베이어 끝단"])
 
     def test_every_start_homes_the_dobot_before_the_belt_runs(self):
         self.config["arm"]["enabled"] = self.config["agv"]["enabled"] = False

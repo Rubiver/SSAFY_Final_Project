@@ -140,8 +140,12 @@ class LineController:
             updated = datetime.fromtimestamp(self._pallet_file().stat().st_mtime).isoformat(timespec="seconds")
         except OSError:
             updated = None
-        return {"enabled": enabled, "count": count, "capacity": capacity, "full": enabled and count >= capacity,
-                "waiting": self.state == "PALLET", "line_state": self.state, "updated_at": updated}
+        # full starts the transport's robot. The fifth board counts while the Dobot is still above the
+        # pallet, so full comes only once it is back at rest, and never in an error or while homing.
+        state = self.state
+        full = enabled and count >= capacity and state not in {"DOBOT", "PREPARE", "ERROR", "ESTOP"}
+        return {"enabled": enabled, "count": count, "capacity": capacity, "full": full,
+                "waiting": state == "PALLET", "line_state": state, "updated_at": updated}
 
     def empty_pallet(self):
         """The transport took the stack away (POST /api/pallet/empty): count from zero again."""
@@ -160,7 +164,7 @@ class LineController:
 
     def fill_pallet(self):
         """Test aid (POST /api/pallet/fill): call the pallet full without stacking five boards, to try
-        the wait and the hand-over. The real pallet stays empty, so the Dobot cannot run into a stack."""
+        the wait and the hand-over. A belt waiting for a board stops at once. The real pallet stays empty, so the Dobot cannot run into a stack."""
         if self.state == "DOBOT":
             raise InferenceError("Dobot이 불량품을 팔레트로 옮기는 중입니다. 끝난 뒤 다시 시도하세요.", 409)
         before = self.pallet()
@@ -169,7 +173,7 @@ class LineController:
         capacity = before["capacity"]
         arm = getattr(self.cell, "dobot", None)
         if arm is not None and hasattr(arm, "pallet_count"):
-            arm.pallet_count = capacity            # the running line waits after this cycle
+            arm.pallet_count = capacity            # a feed pauses at once, any other step ends first
             arm._save_pallet()
         else:
             self._pallet_file().parent.mkdir(parents=True, exist_ok=True)
@@ -393,7 +397,7 @@ class LineController:
     def _feed(self, record, settle=False):
         """Bring a board to the stop, recovering from what the camera can get wrong on the way.
         settle: put the board that is already there back at the stop (no motion if it still rests there)."""
-        from pcb_line_devices import BoardLost, BoardPassed, FeedTimeout
+        from pcb_line_devices import BoardLost, BoardPassed, FeedPaused, FeedTimeout
         cell = self.cell
         while True:
             if self.stop_event.is_set():
@@ -403,6 +407,8 @@ class LineController:
                 if (cell.conveyor.settle() if settle else cell.conveyor.feed()) is False:
                     raise OperatorStop()
                 return
+            except FeedPaused:
+                self._await_pallet(record)         # filled while the belt was waiting for a board
             except FeedTimeout as error:
                 self._event("보드 대기", str(error), "벨트를 다시 돌리며 보드를 계속 기다립니다", record)
             except BoardPassed as error:
@@ -414,6 +420,7 @@ class LineController:
 
     def _cycle(self, pool, model, record):
         cell, retries = self.cell, record["retries"]
+        self._await_pallet(record)                 # started with a full pallet: the belt stays still
         self._feed(record)
         message = None
         for attempt in range(JUDGE_ATTEMPTS):
@@ -452,7 +459,7 @@ class LineController:
             return
         if verdict == "NG":
             if hasattr(cell.dobot, "pallet_full"):
-                self._await_pallet(record)         # started with a full pallet
+                self._await_pallet(record)         # filled since the board was fed
             for attempt in (0, 1):
                 self._set("DOBOT", "불량 · Dobot 흡착 분류" if not attempt else "흡착 재시도")
                 fixed = getattr(cell.dobot, "fixed_pick", None)

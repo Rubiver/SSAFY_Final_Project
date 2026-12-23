@@ -59,6 +59,10 @@ class FeedTimeout(BoardLost):
     """No board arrived in time; normally there is just none on the belt yet."""
 
 
+class FeedPaused(DeviceFault):
+    """The belt was stopped because the pallet is full. The same feed goes on once it is empty."""
+
+
 class BeltLapse(DeviceFault):
     """The Pi stopped the belt itself because answers came too late (a Wi-Fi gap)."""
     def __init__(self):
@@ -1023,6 +1027,7 @@ class Conveyor(Device):
         super().__init__(wait)
         self.hub, self.camera, self.config, self.stopping = hub, camera, config, stopping
         self.direction = None                      # sign of a board's offset change while fed, once seen
+        self.paused = lambda: False                # true while the pallet is full: the belt must stand still
         self.stop_delay_s = 0.0                    # belt test only: hold the stop back, as a slower link would
         self.fed = {}                              # how the last feed stopped, for the belt test
 
@@ -1053,6 +1058,8 @@ class Conveyor(Device):
         self.camera.flush()
         offset = self.camera.board_offset()
         if offset is None or abs(offset) > self.RESTING:
+            if self.paused():
+                raise FeedPaused("팔레트가 가득 차 벨트를 돌리지 않습니다.")
             limit = time.monotonic() + self.config["feed_timeout_s"]
             self.hub.run()
             seen, lost, last, lapses, first = 0, 0, None, 0, None
@@ -1062,6 +1069,9 @@ class Conveyor(Device):
                     self.hub.stop()
                     self.state = "대기"
                     return False
+                if self.paused():
+                    self.hub.stop()
+                    raise FeedPaused("팔레트가 가득 차 벨트를 멈췄습니다.")
                 if time.monotonic() > limit:
                     self.hub.stop()
                     raise FeedTimeout(f"{self.config['feed_timeout_s']}초 동안 보드가 화면 중앙에 오지 않았습니다. "
@@ -1699,6 +1709,7 @@ class HardwareCell:
                 self.dobot = self._add(Operator(wait, self.camera))
             self.conveyor = self._add(Conveyor(BeltHub(self.config["conveyor"]), self.camera,
                                                self.config["conveyor"], wait, stopping))
+            self.conveyor.paused = lambda: getattr(self.dobot, "pallet_full", False)
             self.arm = self._add(
                 SoArm(ServoBus(open_serial(self.config["arm"]["port"], 1_000_000)), self.config["arm"], wait,
                       load_taught(root)) if self.config["arm"]["enabled"] else Disabled(wait, SoArm.name))
