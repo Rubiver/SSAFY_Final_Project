@@ -1,0 +1,11 @@
+# HOME <-> 폐기장 좌표 (map 좌표계, x/y는 m, yaw_deg는 도)
+# home, dump는 `python3 shuttle.py record home` / `record dump`로 채운다.
+# via_*는 선택 사항: 항상 같은 길로 가게 할 중간 지점. 예) - {x: 0.5, y: -0.2, yaw_deg: 0}
+home: {x: -0.765, y: -0.081, yaw_deg: -174.4}
+dump: {x: -2.123, y: -0.230, yaw_deg: 88.0}
+via_to_dump:
+  - {x: -1.10, y: -0.92, yaw_deg: 180}   # 통로 오른쪽 입구, 왼쪽을 보고
+  - {x: -1.95, y: -0.85, yaw_deg: 90}    # 통로를 지난 뒤, 폐기장을 보고
+via_to_home:
+  - {x: -1.95, y: -0.88, yaw_deg: 0}     # 통로 왼쪽 입구, 오른쪽을 보고
+  - {x: -1.05, y: -0.85, yaw_deg: 45}    # 통로를 지난 뒤
